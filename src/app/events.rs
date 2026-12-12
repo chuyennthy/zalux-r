@@ -96,7 +96,7 @@ pub fn sync_summary(v: &Value) -> String {
 
 /// Khởi động bơm sự kiện realtime từ `api::take_events()` vào GPUI UI loop.
 pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
-    let Some(mut rx) = api::take_events() else {
+    let Some(mut rx) = crate::local_api::take_ui_events().or_else(crate::api::take_events) else {
         return;
     };
     // Cầu nối qua tokio::sync::mpsc::unbounded_channel (executor-agnostic) để

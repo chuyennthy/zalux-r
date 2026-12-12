@@ -11,6 +11,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod api;
 #[allow(dead_code)]
 mod app;
+#[allow(dead_code)]
+mod local_api;
 mod emoji_shortcode;
 mod i18n;
 mod message_code;
@@ -1092,6 +1094,14 @@ fn main() {
     let _ = notify_rust::set_application("io.zalux.ZaluxR");
     system::notification::install_delegate();
     system::SystemManager::install(api::events_tx());
+    // ZALUX LOCAL API: start background HTTP/WS server (read/send messages, QR login, realtime).
+    let local_api_port: u16 = std::env::var("ZALUX_API_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(local_api::DEFAULT_PORT);
+    if let Err(e) = local_api::start(local_api_port) {
+        tracing::warn!("[local-api] cannot start API on 127.0.0.1:{local_api_port}: {e}");
+    }
 
     let boot_win = system::startup_window_plan();
     let custom_font = ui::theme::custom_font::startup_font();
