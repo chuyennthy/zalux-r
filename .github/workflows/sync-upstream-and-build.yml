@@ -66,8 +66,12 @@ jobs:
 
       - name: Build release exe
         if: steps.sync.outputs.should_build == 'true'
-        shell: bash
-        run: cargo build --release --bin zalux-r
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Strawberry\perl\bin") {
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+          }
+          cargo build --release --bin zalux-r
 
       - name: Package & publish GitHub Release
         if: steps.sync.outputs.should_build == 'true'
