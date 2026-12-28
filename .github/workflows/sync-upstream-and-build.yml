@@ -20,17 +20,30 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch upstream & rebase feature/api
+        id: sync
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           git config user.name "zalux-autoupdate-bot"
           git config user.email "bot@users.noreply.github.com"
           git remote add upstream https://github.com/todo-laterx/zalux-r.git || true
+          BEFORE_SHA="$(git rev-parse HEAD)"
           git fetch upstream main --tags
           git rebase upstream/main
-          git push --force-with-lease origin feature/api
+          AFTER_SHA="$(git rev-parse HEAD)"
+          TAG="api-$(git rev-parse --short HEAD)"
+          if [ "$BEFORE_SHA" = "$AFTER_SHA" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "No new upstream changes and release $TAG already exists. Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            git push --force-with-lease origin feature/api
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Ensure in-app updater points to fork repo
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -44,16 +57,20 @@ jobs:
           fi
 
       - name: Install Rust toolchain
+        if: steps.sync.outputs.should_build == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
+        if: steps.sync.outputs.should_build == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Build release exe
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         run: cargo build --release --bin zalux-r
 
       - name: Package & publish GitHub Release
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
