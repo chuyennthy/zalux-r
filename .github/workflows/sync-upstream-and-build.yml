@@ -30,6 +30,19 @@ jobs:
           git rebase upstream/main
           git push --force-with-lease origin feature/api
 
+      - name: Ensure in-app updater points to fork repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f src/system/updater.rs ]; then
+            sed -i 's|todo-laterx/zalux-r|chuyennthy/zalux-r|g' src/system/updater.rs
+            if ! git diff --quiet src/system/updater.rs; then
+              git add src/system/updater.rs
+              git commit -m "chore(updater): auto-point in-app updater to chuyennthy/zalux-r"
+              git push origin feature/api
+            fi
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
