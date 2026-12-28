@@ -2,8 +2,8 @@ name: Sync Upstream & Build API Exe
 
 on:
   schedule:
-    # Check upstream at 21:30 Asia/Bangkok (14:30 UTC) on Monday & Friday
-    - cron: '30 14 * * 1,5'
+    # Check upstream daily at 00:30 Asia/Bangkok (17:30 UTC)
+    - cron: '30 17 * * *'
   workflow_dispatch:
 
 permissions:
