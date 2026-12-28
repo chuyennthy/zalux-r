@@ -351,7 +351,7 @@ async fn post_media(State(st): State<AppState>, Json(req): Json<SendMediaReq>) -
         return err(StatusCode::BAD_REQUEST, "cần `file_path` hoặc `data_base64` + `filename`");
     };
 
-    match crate::api::send_file_with_options(&tid, &path, &req.caption, None).await {
+    match crate::api::send_file_with_options(&tid, &path, &req.caption, None, None).await {
         Ok(()) => {
             let resp = json!({"file": path, "caption": req.caption});
             dedup_put(&st, &tid, req.client_id.as_deref(), &resp);
