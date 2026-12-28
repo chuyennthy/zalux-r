@@ -1,0 +1,58 @@
+name: Sync Upstream & Build API Exe
+
+on:
+  schedule:
+    # Check upstream at 21:30 Asia/Bangkok (14:30 UTC) on Monday & Friday
+    - cron: '30 14 * * 1,5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout fork feature/api
+        uses: actions/checkout@v4
+        with:
+          ref: feature/api
+          fetch-depth: 0
+
+      - name: Fetch upstream & rebase feature/api
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "zalux-autoupdate-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git remote add upstream https://github.com/todo-laterx/zalux-r.git || true
+          git fetch upstream main --tags
+          git rebase upstream/main
+          git push --force-with-lease origin feature/api
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release exe
+        shell: bash
+        run: cargo build --release --bin zalux-r
+
+      - name: Package & publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="api-$(git rev-parse --short HEAD)"
+          cp target/release/zalux-r.exe zalux-r.exe
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, skipping."
+          else
+            gh release create "$TAG" zalux-r.exe \
+              --title "Zalux-R API ($TAG)" \
+              --notes "Auto-rebased feature/api onto upstream/main and built on windows-latest." \
+              --latest
+          fi
