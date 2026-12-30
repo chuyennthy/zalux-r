@@ -76,6 +76,9 @@ pub struct AppStore {
     pub chat_seq: u64,
     pub has_older: bool,
     pub has_newer: bool,
+    /// Tăng khi áp dụng kết quả trang lịch sử cũ (kể cả hết trang), để UI
+    /// phân biệt prepend với nhảy tìm kiếm hoặc đổi cửa sổ tin nhắn.
+    pub older_page_seq: u64,
     pub load_older_busy: bool,
     pub load_older_tid: Option<String>,
     pub load_newer_busy: bool,
@@ -118,6 +121,8 @@ pub struct AppStore {
 
     // --- Panel Thông tin & Popup Nhóm/Người ---
     pub show_info: bool,
+    /// Bề rộng do người dùng kéo, theo đơn vị logic; `None` giữ mặc định responsive.
+    pub info_panel_preferred_width: Option<f32>,
     pub group_popup_open: bool,
     pub group_popup_settings: bool,
     pub group_popup_members: bool,
@@ -329,6 +334,8 @@ pub struct AppStore {
     pub mention_read_gen: HashMap<String, u64>,
     pub saved_files: HashMap<String, String>,
     pub downloading_files: HashSet<String>,
+    /// Hội thoại đã bật tự tải tệp mới ≤ 20 MiB (#263-1, mặc định trống = OFF).
+    pub auto_download_threads: HashSet<String>,
     pub select_mode: bool,
     pub selected_msgs: Vec<usize>,
     /// Mốc chọn cho Shift+Click / kéo chọn (#199): chỉ số tin nhắn neo dải chọn.
@@ -410,6 +417,7 @@ impl AppStore {
             chat_seq: 0,
             has_older: true,
             has_newer: false,
+            older_page_seq: 0,
             load_older_busy: false,
             load_older_tid: None,
             load_newer_busy: false,
@@ -453,6 +461,7 @@ impl AppStore {
             thread_drafts: HashMap::new(),
             typing_until: 0,
             show_info: false,
+            info_panel_preferred_width: settings.info_panel_width,
             group_popup_open: false,
             group_popup_settings: false,
             group_popup_members: false,
@@ -622,6 +631,7 @@ impl AppStore {
             mention_read_gen: HashMap::new(),
             saved_files: HashMap::new(),
             downloading_files: HashSet::new(),
+            auto_download_threads: HashSet::new(),
             select_mode: false,
             selected_msgs: Vec::new(),
             select_anchor: None,
@@ -1266,6 +1276,7 @@ impl AppStore {
         self.forward_media = None;
         self.forward_search.clear();
         self.saved_files.clear();
+        self.auto_download_threads.clear();
         self.downloading_files.clear();
         self.playing_voice_url = None;
         self.playing_voice_started_at = None;
@@ -1869,13 +1880,78 @@ pub fn lightbox_item_from_photo(p: &api::MediaPhoto) -> Option<LightboxItem> {
     }
 }
 
+fn canonical_lightbox_url_key(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    api::img_cache_key(trimmed, 0)
+}
+
 pub fn build_lightbox_gallery(
     photos_desc: &[api::MediaPhoto],
     messages_asc: &[api::Message],
     fallback_item: &LightboxItem,
 ) -> (Vec<LightboxItem>, usize) {
     let mut items: Vec<LightboxItem> = Vec::new();
-    let mut seen = HashSet::<String>::new();
+    let mut seen_urls = HashSet::<String>::new();
+    let mut seen_msg_ids = HashSet::<String>::new();
+    let mut seen_cli_ids = HashSet::<String>::new();
+
+    let register_seen = |it: &LightboxItem,
+                         seen_urls: &mut HashSet<String>,
+                         seen_msg_ids: &mut HashSet<String>,
+                         seen_cli_ids: &mut HashSet<String>| {
+        if !it.url.is_empty() {
+            seen_urls.insert(it.url.clone());
+            let k = canonical_lightbox_url_key(&it.url);
+            if !k.is_empty() {
+                seen_urls.insert(k);
+            }
+        }
+        if !it.thumb.is_empty() {
+            seen_urls.insert(it.thumb.clone());
+            let k = canonical_lightbox_url_key(&it.thumb);
+            if !k.is_empty() {
+                seen_urls.insert(k);
+            }
+        }
+        if !it.msg_id.is_empty() {
+            seen_msg_ids.insert(it.msg_id.clone());
+        }
+        if !it.cli_id.is_empty() {
+            seen_cli_ids.insert(it.cli_id.clone());
+        }
+    };
+
+    let is_already_seen = |url: &str,
+                           thumb: &str,
+                           msg_id: &str,
+                           cli_id: &str,
+                           seen_urls: &HashSet<String>,
+                           seen_msg_ids: &HashSet<String>,
+                           seen_cli_ids: &HashSet<String>|
+     -> bool {
+        if !msg_id.is_empty() && seen_msg_ids.contains(msg_id) {
+            return true;
+        }
+        if !cli_id.is_empty() && seen_cli_ids.contains(cli_id) {
+            return true;
+        }
+        for u in [url, thumb] {
+            if !u.is_empty() {
+                if seen_urls.contains(u) {
+                    return true;
+                }
+                let k = canonical_lightbox_url_key(u);
+                if !k.is_empty() && seen_urls.contains(&k) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     // Lập bản đồ URL -> (msg_id, cli_id, ts) từ `messages_asc` để gắn mã tin nhắn vào cả ảnh từ gallery.
     let mut url_to_msg: HashMap<String, (String, String, i64)> = HashMap::new();
     for m in messages_asc.iter() {
@@ -1894,59 +1970,107 @@ pub fn build_lightbox_gallery(
     }
     for p in photos_desc.iter().rev() {
         if let Some(mut it) = lightbox_item_from_photo(p) {
-            if seen.insert(it.url.clone()) {
-                if it.msg_id.is_empty() && it.cli_id.is_empty() {
-                    if let Some((mid, cid, ts)) = url_to_msg
-                        .get(&it.url)
-                        .or_else(|| url_to_msg.get(&it.thumb))
-                    {
-                        it.msg_id = mid.clone();
-                        it.cli_id = cid.clone();
-                        if it.ts == 0 {
-                            it.ts = *ts;
-                        }
+            if it.msg_id.is_empty() && it.cli_id.is_empty() {
+                if let Some((mid, cid, ts)) = url_to_msg
+                    .get(&it.url)
+                    .or_else(|| url_to_msg.get(&it.thumb))
+                {
+                    it.msg_id = mid.clone();
+                    it.cli_id = cid.clone();
+                    if it.ts == 0 {
+                        it.ts = *ts;
                     }
                 }
+            }
+            if !is_already_seen(
+                &it.url,
+                &it.thumb,
+                &it.msg_id,
+                &it.cli_id,
+                &seen_urls,
+                &seen_msg_ids,
+                &seen_cli_ids,
+            ) {
+                register_seen(&it, &mut seen_urls, &mut seen_msg_ids, &mut seen_cli_ids);
                 items.push(it);
             }
         }
     }
+    // Bổ sung tin ảnh/video có trong `messages_asc` nhưng chưa nằm trong `photos_desc`
+    // (ví dụ tin live vừa tới hoặc lúc `s.media` mới có Stage-1 preview 24 ảnh).
+    // - Không trộn `gif` (`chat.gif` được coi như sticker, tách khỏi kho Ảnh/Video).
+    // - Ưu tiên `att.href` (ảnh HD / link video gốc) TRƯỚC `att.url` (vốn là thumbnail!),
+    //   khử trùng theo cả `msg_id`, `cli_id`, URL gốc & thumbnail, và chèn đúng vị trí
+    //   thời gian `ts` thay vì nối bừa sau hình cuối.
     for m in messages_asc.iter() {
         let Some(att) = m.attachment.as_ref() else {
             continue;
         };
-        if !matches!(att.kind.as_str(), "image" | "gif" | "video") {
+        if !matches!(att.kind.as_str(), "image" | "video") {
             continue;
         }
-        let full = if !att.url.is_empty() {
-            att.url.clone()
+        let is_vid = att.kind == "video"
+            || is_video_media_url(&att.href)
+            || is_video_media_url(&att.url);
+        let full = if is_vid {
+            if !att.href.is_empty() && is_video_media_url(&att.href) {
+                att.href.clone()
+            } else if !att.href.is_empty() {
+                att.href.clone()
+            } else if !att.url.is_empty() {
+                att.url.clone()
+            } else {
+                att.thumb.clone()
+            }
         } else if !att.href.is_empty() {
             att.href.clone()
+        } else if !att.url.is_empty() {
+            att.url.clone()
         } else {
             att.thumb.clone()
         };
-        if full.is_empty() || !seen.insert(full.clone()) {
+        if full.is_empty() {
             continue;
         }
         let preview = if !att.thumb.is_empty() {
             att.thumb.clone()
+        } else if !att.url.is_empty() {
+            att.url.clone()
         } else {
             full.clone()
         };
-        let mut it = LightboxItem::media(
-            full,
-            preview,
-            att.kind == "video" || is_video_media_url(&att.href),
-        );
+        if is_already_seen(
+            &full,
+            &preview,
+            &m.id,
+            &m.cli_id,
+            &seen_urls,
+            &seen_msg_ids,
+            &seen_cli_ids,
+        ) {
+            continue;
+        }
+        let mut it = LightboxItem::media(full, preview, is_vid);
         it.msg_id = m.id.clone();
         it.cli_id = m.cli_id.clone();
         it.ts = m.ts;
-        items.push(it);
+        register_seen(&it, &mut seen_urls, &mut seen_msg_ids, &mut seen_cli_ids);
+        if it.ts > 0 && items.iter().all(|x| x.ts > 0) {
+            let pos = items.partition_point(|x| x.ts <= it.ts);
+            items.insert(pos, it);
+        } else {
+            items.push(it);
+        }
     }
+    let fb_url_key = canonical_lightbox_url_key(&fallback_item.url);
+    let fb_thumb_key = canonical_lightbox_url_key(&fallback_item.thumb);
     let index = if let Some(pos) = items.iter().position(|it| {
         it.url == fallback_item.url
             || (!fallback_item.msg_id.is_empty() && it.msg_id == fallback_item.msg_id)
+            || (!fallback_item.cli_id.is_empty() && it.cli_id == fallback_item.cli_id)
             || (!fallback_item.thumb.is_empty() && it.thumb == fallback_item.thumb)
+            || (!fb_url_key.is_empty() && canonical_lightbox_url_key(&it.url) == fb_url_key)
+            || (!fb_thumb_key.is_empty() && canonical_lightbox_url_key(&it.thumb) == fb_thumb_key)
     }) {
         pos
     } else {
@@ -1963,8 +2087,14 @@ pub fn build_lightbox_gallery(
                 }
             }
         }
-        items.push(fb);
-        items.len().saturating_sub(1)
+        if fb.ts > 0 && items.iter().all(|x| x.ts > 0) {
+            let pos = items.partition_point(|x| x.ts <= fb.ts);
+            items.insert(pos, fb);
+            pos
+        } else {
+            items.push(fb);
+            items.len().saturating_sub(1)
+        }
     };
     (items, index)
 }
@@ -2141,7 +2271,9 @@ mod draft_tests {
         assert_eq!(s.droplet_absorb_gen, 2);
 
         // reset_account_session_state phải xoá sạch trạng thái peek và hàng đợi cầu liquid.
+        s.auto_download_threads.insert("t-old-account".into());
         s.reset_account_session_state();
+        assert!(s.auto_download_threads.is_empty());
         assert!(s.collapsed_peek_bubbles.is_empty());
         assert!(s.pending_liquid_cues.is_empty());
         assert!(s.peek_hovered_tid.is_none());
@@ -2278,5 +2410,111 @@ mod alias_tests {
         assert!(s.hidden_msgs_cache.is_empty());
         assert!(s.global_msg_search_hits.is_empty());
         assert!(s.chat_search_hits.is_empty());
+    }
+
+    #[test]
+    fn build_lightbox_gallery_dedupes_thumb_vs_href_excludes_gifs_and_preserves_chronology() {
+        let photos_desc = vec![
+            api::MediaPhoto {
+                url: "https://t-f20.zdn.vn/p3-thumb.jpg".into(),
+                thumb: "https://t-f20.zdn.vn/p3-thumb.jpg".into(),
+                href: "https://b-f11.zdn.vn/p3-hd.jpg".into(),
+                kind: "chat.photo".into(),
+                ts: 3000,
+                msg_id: "m3".into(),
+                cli_id: "c3".into(),
+            },
+            api::MediaPhoto {
+                url: "https://t-f20.zdn.vn/v2-thumb.jpg".into(),
+                thumb: "https://t-f20.zdn.vn/v2-thumb.jpg".into(),
+                href: "https://video-stal-2.dlmd.me/gr/1/v2".into(),
+                kind: "chat.video.msg".into(),
+                ts: 2000,
+                msg_id: "m2".into(),
+                cli_id: "c2".into(),
+            },
+        ];
+
+        // `messages_asc` có att.url = thumb, att.href = HD/video (đúng shape api::message_from_row),
+        // kèm 1 ảnh cũ hơn (ts=1000 chưa nằm trong Stage-1 preview), 1 GIF (không trộn gallery),
+        // và 1 ảnh live mới hơn (ts=4000).
+        let mk_msg = |id: &str, ts: i64, kind: &str, url: &str, href: &str, thumb: &str| api::Message {
+            id: id.into(),
+            cli_id: format!("c-{id}"),
+            ts,
+            attachment: Some(api::Attachment {
+                kind: kind.into(),
+                url: url.into(),
+                href: href.into(),
+                thumb: thumb.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let messages_asc = vec![
+            mk_msg(
+                "m1",
+                1000,
+                "image",
+                "https://t-f20.zdn.vn/p1-thumb.jpg",
+                "https://b-f11.zdn.vn/p1-hd.jpg",
+                "https://t-f20.zdn.vn/p1-thumb.jpg",
+            ),
+            mk_msg(
+                "m2",
+                2000,
+                "video",
+                "https://t-f20.zdn.vn/v2-thumb.jpg",
+                "https://video-stal-2.dlmd.me/gr/1/v2",
+                "https://t-f20.zdn.vn/v2-thumb.jpg",
+            ),
+            mk_msg(
+                "m2-gif",
+                2500,
+                "gif",
+                "https://zgif-v2.zdn.vn/funny.gif",
+                "https://zgif-v2.zdn.vn/funny.gif",
+                "https://zgif-v2.zdn.vn/funny.gif",
+            ),
+            mk_msg(
+                "m3",
+                3000,
+                "image",
+                "https://t-f20.zdn.vn/p3-thumb.jpg",
+                "https://b-f11.zdn.vn/p3-hd.jpg",
+                "https://t-f20.zdn.vn/p3-thumb.jpg",
+            ),
+            mk_msg(
+                "m4",
+                4000,
+                "image",
+                "https://t-f20.zdn.vn/p4-thumb.jpg",
+                "https://b-f11.zdn.vn/p4-hd.jpg",
+                "https://t-f20.zdn.vn/p4-thumb.jpg",
+            ),
+        ];
+
+        let clicked = LightboxItem::media(
+            "https://b-f11.zdn.vn/p3-hd.jpg".into(),
+            "https://t-f20.zdn.vn/p3-thumb.jpg".into(),
+            false,
+        );
+        let (items, idx) = build_lightbox_gallery(&photos_desc, &messages_asc, &clicked);
+
+        // Phải có đúng 4 mục theo đúng thứ tự thời gian [1000, 2000, 3000, 4000]:
+        // không có ảnh/video trùng thừa sau hình cuối, không trộn GIF.
+        let urls: Vec<&str> = items.iter().map(|it| it.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://b-f11.zdn.vn/p1-hd.jpg",
+                "https://video-stal-2.dlmd.me/gr/1/v2",
+                "https://b-f11.zdn.vn/p3-hd.jpg",
+                "https://b-f11.zdn.vn/p4-hd.jpg",
+            ]
+        );
+        assert_eq!(idx, 2);
+        assert!(items[1].video);
+        assert!(!items[0].video && !items[2].video && !items[3].video);
     }
 }

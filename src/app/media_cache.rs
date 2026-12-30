@@ -8,7 +8,7 @@
 //!
 //! Có khử trùng inflight (waiter fan-out) và backoff lỗi hợp lý, không chặn luồng UI GPUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,14 +23,59 @@ const MAX_AVATAR_ENTRIES: usize = 512;
 const MAX_AVATAR_BYTES: usize = 24 * 1024 * 1024; // 24 MB (Wave A: hạ trần đỉnh RAM/VRAM, LRU nóng vẫn mở tức thì)
 const MAX_MEDIA_ENTRIES: usize = 64;
 const MAX_MEDIA_BYTES: usize = 24 * 1024 * 1024; // 24 MB (ảnh chat + lưới GIF thumb)
-const MAX_LIGHTBOX_ENTRIES: usize = 2;
-const MAX_LIGHTBOX_BYTES: usize = 32 * 1024 * 1024; // 32 MB (ảnh hiện tại + ảnh kề)
+/// Tier dành riêng ảnh tĩnh lẻ khi khung vật lý không cần preview 960px.
+pub(crate) const COMPACT_CHAT_PREVIEW_WIDTH: u32 = 512;
+const MAX_LIGHTBOX_ENTRIES: usize = 6;
+const MAX_LIGHTBOX_BYTES: usize = 128 * 1024 * 1024; // 128 MiB khi Lightbox đang mở (xả sạch về 0 khi đóng)
 const MAX_EMOJI_ENTRIES: usize = 1600;
 const MAX_EMOJI_BYTES: usize = 12 * 1024 * 1024; // 12 MB (byte-cap là chốt chính; entries giữ trần phụ)
 const MAX_CONCURRENT_EMOJI_DECODES: usize = 6;
 const MAX_STICKER_ENTRIES: usize = 24;
 const MAX_STICKER_BYTES: usize = 12 * 1024 * 1024; // 12 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
+const FIRST_FAIL_BACKOFF_SECS: u64 = 3;
+const MAX_EXPIRED_ENTRIES: usize = 2048;
+
+fn fail_backoff_secs(retries: u32) -> u64 {
+    if retries <= 1 {
+        FIRST_FAIL_BACKOFF_SECS
+    } else {
+        FAIL_BACKOFF_SECS
+    }
+}
+
+/// Làn ưu tiên tải ảnh (#268): ảnh chat/HD tối đa 8 tải đồng thời.
+static CHAT_MEDIA_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+/// Làn avatar riêng (#268): tối đa 6, không bị ảnh chat chiếm hết lượt.
+static AVATAR_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+/// Làn HD Lightbox riêng: tối đa 4, không phải xếp hàng sau thumbnail filmstrip/chat.
+static LIGHTBOX_HD_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn chat_media_semaphore() -> Arc<tokio::sync::Semaphore> {
+    CHAT_MEDIA_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+}
+
+fn avatar_semaphore() -> Arc<tokio::sync::Semaphore> {
+    AVATAR_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(6)))
+        .clone()
+}
+
+fn lightbox_hd_semaphore() -> Arc<tokio::sync::Semaphore> {
+    LIGHTBOX_HD_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+}
+
+fn semaphore_for_pool(pool: Pool) -> Arc<tokio::sync::Semaphore> {
+    match pool {
+        Pool::Avatar => avatar_semaphore(),
+        Pool::Media => chat_media_semaphore(),
+        Pool::LightboxHd => lightbox_hd_semaphore(),
+    }
+}
 
 /// Dữ liệu khung hình giải mã sẵn cho sticker (tĩnh = 1 khung, động sprite/GIF = N khung)
 /// để UI tự điều khiển phát mượt đúng 3 lượt khi rê chuột (không phụ thuộc vòng lặp vô hạn).
@@ -46,6 +91,85 @@ enum Pool {
     Avatar,
     Media,
     LightboxHd,
+}
+
+/// Ảnh album chỉ cần vùng hiển thị tại kích thước vật lý của ô.
+/// Dành tối đa nửa ngân sách media cho mỗi album để chừa chỗ ảnh khác.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AlbumThumbSize {
+    width: u32,
+    height: u32,
+}
+
+impl AlbumThumbSize {
+    pub(crate) fn for_tile(width_px: f32, height_px: f32, album_count: usize) -> Self {
+        const MIN_SIDE: f64 = 32.0;
+        const MAX_SIDE: f64 = 384.0;
+        const ALBUM_BUDGET_BYTES: usize = MAX_MEDIA_BYTES / 2;
+        let width = f64::from(width_px.max(1.0).ceil());
+        let height = f64::from(height_px.max(1.0).ceil());
+        let pixels_per_tile = (ALBUM_BUDGET_BYTES / 4 / album_count.max(1)).max(1) as f64;
+        let scale = (MAX_SIDE / width.max(height))
+            .min((pixels_per_tile / (width * height)).sqrt())
+            .min(1.0);
+        // MED-10: lượng tử hoá lên bội số 32px (làm tròn lên) để kéo
+        // InfoPanel/cửa sổ không tạo hàng chục cache key lệch nhau 1px.
+        let quantize = |v: f64| -> u32 {
+            let v = v.floor().max(1.0);
+            let q = ((v + 31.0) / 32.0).floor() * 32.0;
+            q.clamp(MIN_SIDE, MAX_SIDE) as u32
+        };
+        Self {
+            width: quantize(width * scale),
+            height: quantize(height * scale),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImageRequest {
+    Legacy { width: u32, square_crop: bool },
+    Album(AlbumThumbSize),
+}
+
+impl ImageRequest {
+    fn width(self) -> u32 {
+        match self {
+            Self::Legacy { width, .. } => width,
+            // LOW-03: ảnh dọc dài trong album phải lấy theo cạnh dài, nếu chỉ
+            // dùng bề rộng sẽ rơi vào `-t256.jpg` chỉ rộng ~26px và bị mờ.
+            Self::Album(size) => size.width.max(size.height),
+        }
+    }
+
+    fn pool(self) -> Pool {
+        match self {
+            Self::Legacy { width, square_crop } => pool_for(width, square_crop),
+            // Không đưa thumbnail album nhỏ (<=160px) vào pool avatar.
+            Self::Album(_) => Pool::Media,
+        }
+    }
+
+    fn key(self, src: &str, rotate_deg: u32) -> String {
+        match self {
+            Self::Legacy { width, square_crop } => make_key(src, width, rotate_deg, square_crop),
+            Self::Album(size) => format!(
+                "album:{}x{}:{}",
+                size.width,
+                size.height,
+                make_key(src, size.width, rotate_deg, false)
+            ),
+        }
+    }
+
+    fn decode(self, bytes: &[u8], rotate_deg: u32) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Legacy { width, square_crop } => {
+                decode_bytes_to_render_image_sized_inner(bytes, width, rotate_deg, square_crop)
+            }
+            Self::Album(size) => decode_album_thumbnail(bytes, size, rotate_deg),
+        }
+    }
 }
 
 fn render_image_bytes(img: &RenderImage) -> usize {
@@ -149,7 +273,17 @@ struct CacheInner {
     /// Đúng 1 GIF động đang hover trong Picker (không bao giờ nạp 30 GIF động cùng lúc làm tràn Polychrome GPU atlas).
     hover_gif: Option<(String, Arc<StickerFrames>)>,
     inflight: HashMap<String, Vec<ReadyCb>>,
+    /// Khoá prefetch HD được ảnh chính (slide hiện tại) promote — tác vụ đang chạy
+    /// không bị huỷ theo `slide_gen` mà hoàn thành luôn cho ảnh chính đang chờ.
+    inflight_promoted: HashSet<String>,
+    /// `LIGHTBOX_GEN` hiệu lực cho từng key đang tải ở làn LightboxHd: khi mở lại
+    /// Lightbox trên cùng key đang inflight, giá trị được cập nhật sang phiên mới
+    /// để tác vụ cũ hoàn thành cho phiên mới thay vì bị huỷ (HIGH-06).
+    inflight_lb_gen: HashMap<String, u64>,
     failed: HashMap<String, (std::time::Instant, u8)>,
+    /// Khoá ảnh đã hết hạn trên máy chủ (chuẩn hoá qua `expired_key`):
+    /// mọi width/biến thể chữ ký của cùng URL dùng chung 1 mục.
+    expired: HashSet<String>,
 }
 
 impl CacheInner {
@@ -163,7 +297,10 @@ impl CacheInner {
             stickers_bytes: 0,
             hover_gif: None,
             inflight: HashMap::new(),
+            inflight_promoted: HashSet::new(),
+            inflight_lb_gen: HashMap::new(),
             failed: HashMap::new(),
+            expired: HashSet::new(),
         }
     }
 
@@ -223,6 +360,29 @@ static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
 static LIGHTBOX_GEN: AtomicU64 = AtomicU64::new(1);
+static LIGHTBOX_SLIDE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Tăng thế hệ slide mỗi khi Lightbox chuyển sang ảnh/video khác để huỷ
+/// tức thì mọi tác vụ prefetch HD thừa của các slide đã lướt qua.
+pub fn bump_lightbox_slide_gen() -> u64 {
+    LIGHTBOX_SLIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn current_lightbox_slide_gen() -> u64 {
+    LIGHTBOX_SLIDE_GEN.load(Ordering::SeqCst)
+}
+
+fn remove_inflight_key(g: &mut CacheInner, key: &str) {
+    let _ = g.inflight.remove(key);
+    let _ = g.inflight_promoted.remove(key);
+    let _ = g.inflight_lb_gen.remove(key);
+}
+
+/// Một tác vụ LightboxHd bị coi là stale khi phiên Lightbox hiện tại khác
+/// `LIGHTBOX_GEN` hiệu lực của key (đã gồm lần promote khi mở lại — HIGH-06).
+fn lightbox_task_stale(pool: Pool, current_gen: u64, effective_lb_gen: u64) -> bool {
+    pool == Pool::LightboxHd && current_gen != effective_lb_gen
+}
 static DROPPED_BYTES_SINCE_PURGE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static BG_PURGE_INFLIGHT: std::sync::atomic::AtomicBool =
@@ -433,6 +593,7 @@ pub fn purge_allocator_memory() {
 /// (`LIGHTBOX_GEN`) & xếp hàng giải phóng GPU Texture Atlas khi đóng Lightbox.
 pub fn clear_lightbox_hd() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    LIGHTBOX_SLIDE_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
@@ -445,6 +606,7 @@ pub fn clear_lightbox_hd() {
 /// - Giữ lại tối đa media `32 / 14 MB`, avatars `256 / 14 MB` gần nhất để quay về cửa sổ chat không chớp.
 pub fn release_after_lightbox() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    LIGHTBOX_SLIDE_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
@@ -459,6 +621,7 @@ pub fn release_after_lightbox() {
 ///   stickers `6 / 2 MB`, emojis `160 / 2 MB`; phần nóng nhất đủ để mở lại không chớp.
 pub fn trim_for_tray() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    LIGHTBOX_SLIDE_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
@@ -475,6 +638,7 @@ pub fn trim_for_tray() {
 
 pub fn clear_cache() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    LIGHTBOX_SLIDE_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.avatars.clear(&mut dropped);
@@ -489,7 +653,10 @@ pub fn clear_cache() {
         }
         // Giữ lại `g.emojis` vì bộ emoji Zalo dùng chung mọi tài khoản.
         g.inflight.clear();
+        g.inflight_promoted.clear();
+        g.inflight_lb_gen.clear();
         g.failed.clear();
+        g.expired.clear();
     }
     enqueue_drops(dropped);
 }
@@ -535,6 +702,116 @@ pub fn render_image_from_rgb24(width: u32, height: u32, rgb: &[u8]) -> Option<Ar
     let mut frames = SmallVec::<[Frame; 1]>::new();
     frames.push(Frame::new(img));
     Some(Arc::new(RenderImage::new(frames)))
+}
+
+/// Trần tổng số điểm ảnh khi giải mã JPEG: 64M pixel × 4 byte BGRA = 256 MiB.
+/// Header `16384×16384` (bom giải nén 1 GiB) bị từ chối trước khi cấp phát.
+const MAX_DECODE_PIXELS: usize = 64_000_000;
+
+fn jpeg_dims_within_decode_budget(w: usize, h: usize) -> bool {
+    // Tràn số khi nhân cũng là vượt ngân sách (phải từ chối cấp phát).
+    w.checked_mul(h).is_some_and(|px| px <= MAX_DECODE_PIXELS)
+}
+
+/// Giải mã JPEG thẳng 1-pass sang BGRA bằng `zune-jpeg` SIMD (không qua
+/// `image`→RGBA→đảo BGRA). Bất kỳ lỗi nào (CMYK/lạ…) → `None` để rơi về nhánh an toàn.
+fn try_decode_jpeg_to_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+        return None;
+    }
+    let opts = zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::BGRA);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), opts);
+    dec.decode_headers().ok()?;
+    let (w, h) = dec.dimensions()?;
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+    if !jpeg_dims_within_decode_budget(w, h) {
+        return None;
+    }
+    let bgra = dec.decode().ok()?;
+    let expect = w.checked_mul(h)?.checked_mul(4)?;
+    if bgra.len() != expect {
+        return None;
+    }
+    Some((w as u32, h as u32, bgra))
+}
+
+/// Thu phóng SIMD 4 kênh (`U8x4`) bằng `fast_image_resize`; dùng chung cho cả
+/// BGRA lẫn RGBA vì phép resize theo từng kênh độc lập với thứ tự kênh.
+fn resize_u8x4_simd(
+    src_w: u32,
+    src_h: u32,
+    src_bytes: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+    fast_bilinear: bool,
+) -> Option<Vec<u8>> {
+    use fast_image_resize::images::{Image, ImageRef};
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let need = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if src_bytes.len() < need {
+        return None;
+    }
+    // MED-03: kiểm tra tràn số khi tính dung lượng buffer đích trước khi cấp phát.
+    let _dst_need = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let src = ImageRef::new(src_w, src_h, src_bytes, PixelType::U8x4).ok()?;
+    let mut dst = Image::new(dst_w, dst_h, PixelType::U8x4);
+    let alg = if fast_bilinear {
+        ResizeAlg::Convolution(FilterType::Bilinear)
+    } else {
+        ResizeAlg::Convolution(FilterType::CatmullRom)
+    };
+    let options = ResizeOptions::new().resize_alg(alg);
+    Resizer::new().resize(&src, &mut dst, &options).ok()?;
+    Some(dst.into_vec())
+}
+
+/// Tạo `Arc<RenderImage>` từ buffer BGRA đã sẵn sàng (0 lần đảo kênh).
+fn render_image_from_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+        return None;
+    }
+    let img = RgbaImage::from_raw(width, height, bgra)?;
+    let mut frames = SmallVec::<[Frame; 1]>::new();
+    frames.push(Frame::new(img));
+    Some(Arc::new(RenderImage::new(frames)))
+}
+
+/// Cắt giữa một buffer 4 kênh theo hàng (đều là 1 vòng copy, không đổi thứ tự kênh).
+fn center_crop_4ch(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    x0: u32,
+    y0: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if x0.checked_add(dst_w)? > src_w || y0.checked_add(dst_h)? > src_h {
+        return None;
+    }
+    let src_stride = (src_w as usize).checked_mul(4)?;
+    let row_bytes = (dst_w as usize).checked_mul(4)?;
+    let mut out = Vec::with_capacity(row_bytes.checked_mul(dst_h as usize)?);
+    for row in 0..dst_h {
+        let start = ((y0 + row) as usize)
+            .checked_mul(src_stride)?
+            .checked_add((x0 as usize).checked_mul(4)?)?;
+        let slice = src.get(start..start + row_bytes)?;
+        out.extend_from_slice(slice);
+    }
+    Some(out)
 }
 
 /// Ngưỡng an toàn kết cấu GPU (Vulkan maxImageDimension2D tối thiểu 4096) và trần tổng số pixel
@@ -660,6 +937,72 @@ fn decode_bytes_to_render_image_sized_inner(
             }
         }
     }
+    // Nhánh JPEG siêu nhanh: giải mã thẳng BGRA 1-pass (chỉ khi không xoay,
+    // không phải GIF — GIF đã xử lý ở trên). Lỗi bất kỳ bước nào → rơi xuống
+    // nhánh `image::load_from_memory` an toàn bên dưới.
+    if rotate_deg % 360 == 0 {
+        if let Some((mut iw, mut ih, mut bgra)) = try_decode_jpeg_to_bgra(bytes) {
+            if square_crop && iw != ih {
+                let side = iw.min(ih);
+                let x = (iw - side) / 2;
+                let y = (ih - side) / 2;
+                if let Some(cropped) = center_crop_4ch(&bgra, iw, ih, side, side, x, y) {
+                    bgra = cropped;
+                    iw = side;
+                    ih = side;
+                }
+            }
+            // Kích thước đích theo đúng công thức của nhánh scalar hiện có.
+            let (out_w, out_h, need_resize, fast_bilinear) = if target_w == 0 {
+                let pixels = (iw as u64).saturating_mul(ih as u64);
+                if pixels > MAX_ORIG_PIXELS || iw > MAX_ORIG_GPU_DIM || ih > MAX_ORIG_GPU_DIM {
+                    let scale_px = if pixels > MAX_ORIG_PIXELS {
+                        (MAX_ORIG_PIXELS as f64 / pixels as f64).sqrt()
+                    } else {
+                        1.0
+                    };
+                    let scale_dim =
+                        (MAX_ORIG_GPU_DIM as f64 / (iw.max(ih).max(1) as f64)).min(1.0);
+                    let scale = scale_px.min(scale_dim);
+                    let nw = ((iw as f64) * scale).round().max(1.0) as u32;
+                    let nh = ((ih as f64) * scale).round().max(1.0) as u32;
+                    (nw, nh, true, false)
+                } else {
+                    (iw, ih, false, false)
+                }
+            } else {
+                let max_h = (target_w.saturating_mul(3)).clamp(target_w, MAX_ORIG_GPU_DIM);
+                if iw > target_w || ih > max_h {
+                    // Giữ tỉ lệ như `DynamicImage::resize(target_w, max_h)`:
+                    // ratio = min(target_w/iw, max_h/ih), làm tròn gần nhất.
+                    let ratio = (f64::from(target_w) / f64::from(iw))
+                        .min(f64::from(max_h) / f64::from(ih));
+                    let nw = ((f64::from(iw) * ratio).round() as u32).max(1);
+                    let nh = ((f64::from(ih) * ratio).round() as u32).max(1);
+                    (nw, nh, true, target_w <= 256)
+                } else {
+                    (iw, ih, false, false)
+                }
+            };
+            let resized_ok = if need_resize {
+                match resize_u8x4_simd(iw, ih, &bgra, out_w, out_h, fast_bilinear) {
+                    Some(resized) => {
+                        bgra = resized;
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                true
+            };
+            if resized_ok {
+                if let Some(img) = render_image_from_bgra(out_w, out_h, bgra) {
+                    return Some(img);
+                }
+            }
+            // Resize SIMD/call tạo ảnh thất bại → rơi xuống nhánh scalar an toàn.
+        }
+    }
     let dyn_img = image::load_from_memory(bytes).ok()?;
     let dyn_img = match rotate_deg % 360 {
         90 => dyn_img.rotate90(),
@@ -681,7 +1024,9 @@ fn decode_bytes_to_render_image_sized_inner(
         dyn_img
     };
     let (iw, ih) = (dyn_img.width(), dyn_img.height());
-    let dyn_img = if target_w == 0 {
+    // Tính kích thước đích + cờ resize trước, rồi ưu tiên SIMD trên buffer RGBA;
+    // thất bại mới fallback `dyn_img.resize` scalar đúng như trước.
+    let (out_w, out_h, need_resize, fast_bilinear): (u32, u32, bool, bool) = if target_w == 0 {
         let pixels = (iw as u64).saturating_mul(ih as u64);
         if pixels > MAX_ORIG_PIXELS || iw > MAX_ORIG_GPU_DIM || ih > MAX_ORIG_GPU_DIM {
             let scale_px = if pixels > MAX_ORIG_PIXELS {
@@ -693,28 +1038,158 @@ fn decode_bytes_to_render_image_sized_inner(
             let scale = scale_px.min(scale_dim);
             let nw = ((iw as f64) * scale).round().max(1.0) as u32;
             let nh = ((ih as f64) * scale).round().max(1.0) as u32;
-            dyn_img.resize(nw, nh, image::imageops::FilterType::CatmullRom)
+            (nw, nh, true, false)
         } else {
-            dyn_img
+            (iw, ih, false, false)
         }
     } else {
         // Preview chat / thumbnail: giới hạn cả chiều ngang lẫn chiều cao (tránh ảnh chụp màn hình
         // siêu dài vd 800x12000 vượt giới hạn texture GPU 4096px hoặc chiếm 30+ MB RAM cho 1 preview).
         let max_h = (target_w.saturating_mul(3)).clamp(target_w, MAX_ORIG_GPU_DIM);
         if iw > target_w || ih > max_h {
-            let filter = if target_w <= 256 {
-                image::imageops::FilterType::Triangle
-            } else {
-                image::imageops::FilterType::CatmullRom
-            };
-            dyn_img.resize(target_w, max_h, filter)
+            let ratio =
+                (f64::from(target_w) / f64::from(iw)).min(f64::from(max_h) / f64::from(ih));
+            let nw = ((f64::from(iw) * ratio).round() as u32).max(1);
+            let nh = ((f64::from(ih) * ratio).round() as u32).max(1);
+            (nw, nh, true, target_w <= 256)
         } else {
-            dyn_img
+            (iw, ih, false, false)
         }
     };
     let rgba = dyn_img.to_rgba8();
+    if need_resize {
+        if let Some(resized) = resize_u8x4_simd(iw, ih, rgba.as_raw(), out_w, out_h, fast_bilinear)
+        {
+            return render_image_from_rgba(out_w, out_h, resized);
+        }
+        let filter = if fast_bilinear {
+            image::imageops::FilterType::Triangle
+        } else {
+            image::imageops::FilterType::CatmullRom
+        };
+        let resized_img = dyn_img.resize(out_w, out_h, filter);
+        let rgba2 = resized_img.to_rgba8();
+        let (w, h) = rgba2.dimensions();
+        return render_image_from_rgba(w, h, rgba2.into_raw());
+    }
     let (w, h) = rgba.dimensions();
     render_image_from_rgba(w, h, rgba.into_raw())
+}
+
+/// Cắt vùng giữa đúng kiểu GPUI ObjectFit::Cover, chỉ dành cho ô album.
+/// Dùng kích thước thực sau giải mã/xoay; không phụ thuộc metadata của tin nhắn.
+/// Không đổi ảnh gốc Lightbox hoặc khoá ảnh preview thường.
+fn decode_album_thumbnail(
+    bytes: &[u8],
+    size: AlbumThumbSize,
+    rotate_deg: u32,
+) -> Option<Arc<RenderImage>> {
+    // Nhánh JPEG không xoay: giải mã thẳng BGRA + cắt giữa Cover + resize SIMD.
+    if rotate_deg % 360 == 0 {
+        if let Some((iw, ih, bgra)) = try_decode_jpeg_to_bgra(bytes) {
+            if iw > 0 && ih > 0 && size.width > 0 && size.height > 0 {
+                let (crop_width, crop_height) = if u64::from(iw) * u64::from(size.height)
+                    > u64::from(ih) * u64::from(size.width)
+                {
+                    (
+                        (u64::from(ih) * u64::from(size.width) / u64::from(size.height)).max(1)
+                            as u32,
+                        ih,
+                    )
+                } else {
+                    (
+                        iw,
+                        (u64::from(iw) * u64::from(size.height) / u64::from(size.width)).max(1)
+                            as u32,
+                    )
+                };
+                let cropped = if crop_width < iw || crop_height < ih {
+                    center_crop_4ch(
+                        &bgra,
+                        iw,
+                        ih,
+                        crop_width,
+                        crop_height,
+                        (iw - crop_width) / 2,
+                        (ih - crop_height) / 2,
+                    )
+                } else {
+                    Some(bgra)
+                };
+                if let Some(cropped) = cropped {
+                    if crop_width > size.width || crop_height > size.height {
+                        if let Some(resized) = resize_u8x4_simd(
+                            crop_width,
+                            crop_height,
+                            &cropped,
+                            size.width,
+                            size.height,
+                            true,
+                        ) {
+                            return render_image_from_bgra(size.width, size.height, resized);
+                        }
+                        // SIMD thất bại: rơi xuống nhánh scalar phía dưới.
+                    } else {
+                        return render_image_from_bgra(crop_width, crop_height, cropped);
+                    }
+                }
+            }
+        }
+    }
+    let image = image::load_from_memory(bytes).ok()?;
+    let image = match rotate_deg % 360 {
+        90 => image.rotate90(),
+        180 => image.rotate180(),
+        270 => image.rotate270(),
+        _ => image,
+    };
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (crop_width, crop_height) =
+        if u64::from(width) * u64::from(size.height) > u64::from(height) * u64::from(size.width) {
+            (
+                (u64::from(height) * u64::from(size.width) / u64::from(size.height)).max(1) as u32,
+                height,
+            )
+        } else {
+            (
+                width,
+                (u64::from(width) * u64::from(size.height) / u64::from(size.width)).max(1) as u32,
+            )
+        };
+    let image = if crop_width < width || crop_height < height {
+        image.crop_imm(
+            (width - crop_width) / 2,
+            (height - crop_height) / 2,
+            crop_width,
+            crop_height,
+        )
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    if crop_width > size.width || crop_height > size.height {
+        if let Some(resized) = resize_u8x4_simd(
+            crop_width,
+            crop_height,
+            rgba.as_raw(),
+            size.width,
+            size.height,
+            true,
+        ) {
+            return render_image_from_rgba(size.width, size.height, resized);
+        }
+        let resized_img = image.resize(
+            size.width,
+            size.height,
+            image::imageops::FilterType::Triangle,
+        );
+        let rgba2 = resized_img.to_rgba8();
+        return render_image_from_rgba(rgba2.width(), rgba2.height(), rgba2.into_raw());
+    }
+    render_image_from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
 }
 
 /// Viền đệm trong suốt (px) bọc quanh mỗi khung hình sticker để triệt tiêu lỗi tràn
@@ -815,12 +1290,34 @@ fn pool_for(width: u32, square_crop: bool) -> Pool {
 
 /// Tra nhanh ảnh đã có sẵn trong RAM cache theo key `(src, width, rotate_deg)`.
 pub fn get_cached(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderImage>> {
-    get_cached_inner(src, width, rotate_deg, false)
+    get_cached_inner(
+        src,
+        ImageRequest::Legacy {
+            width,
+            square_crop: false,
+        },
+        rotate_deg,
+    )
 }
 
 /// Tra nhanh ảnh đại diện (đã cắt vuông 1:1) trong RAM cache.
 pub fn get_cached_avatar(src: &str, width: u32) -> Option<Arc<RenderImage>> {
-    get_cached_inner(src, width, 0, true)
+    get_cached_inner(
+        src,
+        ImageRequest::Legacy {
+            width,
+            square_crop: true,
+        },
+        0,
+    )
+}
+
+pub(crate) fn get_cached_album_thumbnail(
+    src: &str,
+    size: AlbumThumbSize,
+    rotate_deg: u32,
+) -> Option<Arc<RenderImage>> {
+    get_cached_inner(src, ImageRequest::Album(size), rotate_deg)
 }
 
 fn decode_base64_lenient(raw: &str) -> Option<Vec<u8>> {
@@ -835,29 +1332,29 @@ fn decode_base64_lenient(raw: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn get_cached_inner(
-    src: &str,
-    width: u32,
-    rotate_deg: u32,
-    square_crop: bool,
-) -> Option<Arc<RenderImage>> {
+fn get_cached_inner(src: &str, request: ImageRequest, rotate_deg: u32) -> Option<Arc<RenderImage>> {
     if src.is_empty() {
         return None;
     }
-    let key = make_key(src, width, rotate_deg, square_crop);
-    let pool = pool_for(width, square_crop);
+    let key = request.key(src, rotate_deg);
+    let pool = request.pool();
     let t = next_tick();
     let mut in_backoff = false;
     if let Ok(mut g) = cache().lock() {
         if let Some(img) = g.pool_mut(pool).get(&key, t) {
             return Some(img);
         }
-        if let Some((ts, _)) = g.failed.get(&key) {
-            if ts.elapsed().as_secs() < FAIL_BACKOFF_SECS {
+        if let Some((ts, retries)) = g.failed.get(&key) {
+            if ts.elapsed().as_secs() < fail_backoff_secs(u32::from(*retries)) {
                 in_backoff = true;
             }
         }
     }
+    // Album data URI cũng có thể rất lớn: luôn giải mã nền,
+    // không thay đổi đường xử lý QR/avatar hiện tại.
+    let ImageRequest::Legacy { width, square_crop } = request else {
+        return None;
+    };
     // Với `data:image/...` (như QR login) giải mã đồng bộ 1 lần rồi cache ngay;
     // nếu dữ liệu hỏng thì ghi negative-cache để không lặp lại decode trên UI mỗi frame.
     if let Some(rest) = src.strip_prefix("data:image/") {
@@ -889,17 +1386,80 @@ fn get_cached_inner(
     None
 }
 
-/// Kiểm tra nhanh xem khoá ảnh đang nằm trong khoảng thời gian backoff lỗi hay không
-/// (tránh tạo `oneshot` + `cx.spawn` vô ích trên luồng UI khi URL vừa lỗi).
-pub fn is_in_fail_backoff(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> bool {
-    if src.is_empty() {
-        return true;
+/// Khoá hết hạn chuẩn hoá: URL http(s) quy về `api::img_cache_key(clean, 0)`
+/// nên bản gốc/960/512/160 và mọi chữ ký tạm dùng chung 1 khoá hết hạn.
+fn expired_key(src: &str) -> String {
+    let clean = src.trim();
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        api::img_cache_key(clean, 0)
+    } else {
+        clean.to_string()
     }
-    let key = make_key(src, width, rotate_deg, square_crop);
+}
+
+fn mark_expired(expired: &mut HashSet<String>, key: String) {
+    if expired.len() >= MAX_EXPIRED_ENTRIES {
+        expired.clear();
+    }
+    expired.insert(key);
+}
+
+/// `true` khi ảnh/video của `src` đã được xác nhận hết hạn trên máy chủ Zalo.
+pub fn is_expired(src: &str) -> bool {
+    if src.trim().is_empty() {
+        return false;
+    }
+    let key = expired_key(src);
     cache()
         .lock()
         .ok()
-        .and_then(|g| g.failed.get(&key).map(|(ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS))
+        .map(|g| g.expired.contains(&key))
+        .unwrap_or(false)
+}
+
+/// Xoá mọi mục backoff lỗi tương ứng với `src` (khớp qua `img_cache_key`
+/// hoặc chứa `base_url` không query) để nút "Thử lại" tải lại ngay lập tức.
+pub fn clear_failed_for(src: &str) {
+    let clean = src.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let base_url = clean.split('?').next().unwrap_or(clean);
+    let exp_key = expired_key(clean);
+    if let Ok(mut g) = cache().lock() {
+        g.failed.retain(|k, _| {
+            !(k.contains(&exp_key)
+                || k.contains(clean)
+                || (!base_url.is_empty() && k.contains(base_url)))
+        });
+    }
+}
+
+/// Kiểm tra nhanh xem khoá ảnh đang nằm trong khoảng thời gian backoff lỗi hay không
+/// (tránh tạo `oneshot` + `cx.spawn` vô ích trên luồng UI khi URL vừa lỗi).
+pub fn is_in_fail_backoff(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> bool {
+    src.is_empty() || is_key_in_fail_backoff(&make_key(src, width, rotate_deg, square_crop))
+}
+
+pub(crate) fn is_album_thumb_in_fail_backoff(
+    src: &str,
+    size: AlbumThumbSize,
+    rotate_deg: u32,
+) -> bool {
+    src.is_empty() || is_key_in_fail_backoff(&ImageRequest::Album(size).key(src, rotate_deg))
+}
+
+fn is_key_in_fail_backoff(key: &str) -> bool {
+    cache()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.failed
+                .get(key)
+                .map(|(ts, retries)| {
+                    ts.elapsed().as_secs() < fail_backoff_secs(u32::from(*retries))
+                })
+        })
         .unwrap_or(false)
 }
 
@@ -924,7 +1484,37 @@ pub fn request_image(
     rotate_deg: u32,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
-    request_image_inner(src, width, rotate_deg, false, on_ready)
+    request_image_inner(
+        src,
+        ImageRequest::Legacy {
+            width,
+            square_crop: false,
+        },
+        rotate_deg,
+        None,
+        on_ready,
+    )
+}
+
+/// Prefetch HD cho slide kề / filmstrip hover: tự huỷ khi `slide_gen` đã cũ
+/// (người dùng đã nhảy sang slide khác), trừ khi key được ảnh chính promote.
+pub fn request_image_prefetch(
+    src: String,
+    width: u32,
+    rotate_deg: u32,
+    slide_gen: u64,
+    on_ready: impl FnOnce(String) + Send + 'static,
+) -> Option<Arc<RenderImage>> {
+    request_image_inner(
+        src,
+        ImageRequest::Legacy {
+            width,
+            square_crop: false,
+        },
+        rotate_deg,
+        Some(slide_gen),
+        on_ready,
+    )
 }
 
 /// Đảm bảo ảnh đại diện được tải & cắt vuông 1:1 bất đồng bộ trên Tokio pool.
@@ -933,81 +1523,186 @@ pub fn request_avatar_image(
     width: u32,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
-    request_image_inner(src, width, 0, true, on_ready)
+    request_image_inner(
+        src,
+        ImageRequest::Legacy {
+            width,
+            square_crop: true,
+        },
+        0,
+        None,
+        on_ready,
+    )
+}
+
+pub(crate) fn request_album_thumbnail(
+    src: String,
+    size: AlbumThumbSize,
+    rotate_deg: u32,
+    on_ready: impl FnOnce(String) + Send + 'static,
+) -> Option<Arc<RenderImage>> {
+    request_image_inner(src, ImageRequest::Album(size), rotate_deg, None, on_ready)
 }
 
 fn request_image_inner(
     src: String,
-    width: u32,
+    request: ImageRequest,
     rotate_deg: u32,
-    square_crop: bool,
+    cancel_slide_gen: Option<u64>,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
     if src.is_empty() {
         return None;
     }
-    if let Some(hit) = get_cached_inner(&src, width, rotate_deg, square_crop) {
+    let pool = request.pool();
+    if let Some(hit) = get_cached_inner(&src, request, rotate_deg) {
         return Some(hit);
     }
-    let key = make_key(&src, width, rotate_deg, square_crop);
-    let pool = pool_for(width, square_crop);
+    let key = request.key(&src, rotate_deg);
+    let exp_key = expired_key(&src);
+    let lb_gen = LIGHTBOX_GEN.load(Ordering::SeqCst);
     let t = next_tick();
     {
         let mut g = cache().lock().ok()?;
         if let Some(hit) = g.pool_mut(pool).get(&key, t) {
             return Some(hit);
         }
-        if let Some((ts, _)) = g.failed.get(&key) {
-            if ts.elapsed().as_secs() < FAIL_BACKOFF_SECS {
+        if g.expired.contains(&exp_key) {
+            return None;
+        }
+        if let Some((ts, retries)) = g.failed.get(&key) {
+            if ts.elapsed().as_secs() < fail_backoff_secs(u32::from(*retries)) {
                 return None;
             }
         }
-        if let Some(waiters) = g.inflight.get_mut(&key) {
-            // Đang tải sẵn: chỉ giữ tối đa 2 waiter tránh tích tụ theo frame.
-            if waiters.len() < 2 {
-                waiters.push(Box::new(on_ready));
+        if g.inflight.contains_key(&key) {
+            // Ảnh chính cần gấp (cancel_slide_gen=None) vừa tới đúng key một tác vụ
+            // prefetch cũ đang tải dở: promote để tác vụ đó hoàn thành luôn thay vì
+            // bị huỷ theo slide_gen — 0 công việc lặp lại.
+            if cancel_slide_gen.is_none() {
+                g.inflight_promoted.insert(key.clone());
+                // HIGH-06: mở lại Lightbox trên key đang tải dở từ phiên trước —
+                // cập nhật `LIGHTBOX_GEN` hiệu lực để tác vụ cũ giải cứu cho
+                // phiên mới, không bị huỷ ở các điểm chốt.
+                if pool == Pool::LightboxHd {
+                    g.inflight_lb_gen
+                        .insert(key.clone(), LIGHTBOX_GEN.load(Ordering::SeqCst));
+                }
+            }
+            if let Some(waiters) = g.inflight.get_mut(&key) {
+                if cancel_slide_gen.is_none() {
+                    // Ảnh chính luôn được giữ waiter: tối đa 3, quá thì thay phần tử cuối.
+                    if waiters.len() < 3 {
+                        waiters.push(Box::new(on_ready));
+                    } else if let Some(last) = waiters.last_mut() {
+                        *last = Box::new(on_ready);
+                    }
+                } else if waiters.len() < 2 {
+                    // Đang tải sẵn: chỉ giữ tối đa 2 waiter tránh tích tụ theo frame.
+                    waiters.push(Box::new(on_ready));
+                }
             }
             return None;
+        }
+        if pool == Pool::LightboxHd {
+            g.inflight_lb_gen.insert(key.clone(), lb_gen);
         }
         g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
     }
 
     let src_bg = src.clone();
     let key_bg = key.clone();
-    let lb_gen = LIGHTBOX_GEN.load(Ordering::SeqCst);
+    let exp_key_bg = exp_key.clone();
     super::spawn_bg(async move {
-        let bytes = fetch_raw_bytes(&src_bg, width).await;
-        // Nếu Lightbox đã đóng trong lúc tải mạng: bỏ qua giải mã HD để không tốn CPU/RAM vô ích.
-        if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
+        // Huỷ nguyên tử dưới lock khi Lightbox đã đóng, hoặc prefetch thuộc slide
+        // đã lướt qua — trừ khi ảnh chính vừa promote key này (tránh TOCTOU).
+        let cancel_if_stale = || -> bool {
+            let slide_moved = cancel_slide_gen
+                .is_some_and(|sg| LIGHTBOX_SLIDE_GEN.load(Ordering::SeqCst) != sg);
             if let Ok(mut g) = cache().lock() {
-                let _ = g.inflight.remove(&key_bg);
+                // HIGH-06: so với `LIGHTBOX_GEN` hiệu lực mới nhất của key dưới
+                // lock (có thể đã được promote khi Lightbox mở lại).
+                let effective_lb_gen = g.inflight_lb_gen.get(&key_bg).copied().unwrap_or(lb_gen);
+                let lb_closed =
+                    lightbox_task_stale(pool, LIGHTBOX_GEN.load(Ordering::SeqCst), effective_lb_gen);
+                if !lb_closed && !slide_moved {
+                    return false;
+                }
+                if !lb_closed && g.inflight_promoted.contains(&key_bg) {
+                    return false;
+                }
+                remove_inflight_key(&mut g, &key_bg);
+                return true;
             }
+            // Không lấy được lock: fallback so với `lb_gen` chụp tại lúc tạo tác vụ.
+            slide_moved
+                || lightbox_task_stale(pool, LIGHTBOX_GEN.load(Ordering::SeqCst), lb_gen)
+        };
+        // Điểm chốt 1: thoát sớm trước khi xếp hàng semaphore.
+        if cancel_if_stale() {
             return;
         }
-        let decoded = match bytes {
-            Some(b) => tokio::task::spawn_blocking(move || {
-                decode_bytes_to_render_image_sized_inner(&b, width, rotate_deg, square_crop)
-            })
-            .await
-            .ok()
-            .flatten(),
-            None => None,
+        // Làn ưu tiên (#268): avatar 6 / media 8 / lightbox HD 4 permits, giữ permit
+        // xuyên suốt tải mạng + giải mã để không bão hoà đồng thời.
+        let _permit = semaphore_for_pool(pool).acquire_owned().await.ok();
+        // Điểm chốt 2: ngay sau khi nhận permit (trước tải mạng).
+        if cancel_if_stale() {
+            return;
+        }
+        let fetch_result = fetch_raw_bytes_result(&src_bg, request.width()).await;
+        // Điểm chốt 3: sau tải mạng (trước giải mã CPU) — bỏ qua giải mã HD thừa.
+        if cancel_if_stale() {
+            return;
+        }
+        let (decoded, fetch_expired) = match fetch_result {
+            api::PhotoFetchResult::Expired => (None, true),
+            api::PhotoFetchResult::Ok(b) => {
+                let decoded = tokio::task::spawn_blocking(move || {
+                    request.decode(&b, rotate_deg)
+                })
+                .await
+                .ok()
+                .flatten();
+                (decoded, false)
+            }
+            api::PhotoFetchResult::Failed => (None, false),
         };
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
-            if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
-                // Lightbox đã đóng trong khi đang giải mã: thả ngay `decoded` thay vì chèn ngược 12–48 MB vào cache.
+            // Điểm chốt 4: kiểm tra promoted trực tiếp dưới lock (tránh deadlock
+            // re-lock trong `is_cancelled()`).
+            let promoted = g.inflight_promoted.remove(&key_bg);
+            let effective_lb_gen = g.inflight_lb_gen.remove(&key_bg).unwrap_or(lb_gen);
+            let lb_closed =
+                lightbox_task_stale(pool, LIGHTBOX_GEN.load(Ordering::SeqCst), effective_lb_gen);
+            let slide_cancelled = cancel_slide_gen
+                .is_some_and(|sg| LIGHTBOX_SLIDE_GEN.load(Ordering::SeqCst) != sg);
+            if lb_closed || (slide_cancelled && !promoted) {
+                // Đã đóng Lightbox / slide đã lướt qua: thả ngay `decoded` thay vì
+                // chèn ngược 12–48 MB vào cache và đuổi ảnh đang xem.
                 Vec::new()
+            } else if fetch_expired {
+                mark_expired(&mut g.expired, exp_key_bg.clone());
+                g.failed.remove(&key_bg);
+                // Gọi waiter đúng 1 lần để UI chuyển ngay sang trạng thái hết hạn.
+                ws
             } else if let Some(img) = decoded {
+                g.expired.remove(&exp_key_bg);
                 g.failed.remove(&key_bg);
                 g.pool_mut(pool)
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
                 ws
             } else {
                 record_failed(&mut g.failed, key_bg.clone());
-                // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
-                Vec::new()
+                if pool == Pool::LightboxHd {
+                    // Gọi waiter đúng 1 lần để Lightbox thoát "Đang tải ảnh…"
+                    // sang thẻ lỗi có nút Thử lại (backoff đã ghi nên không lặp).
+                    ws
+                } else {
+                    // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
+                    Vec::new()
+                }
             }
         } else {
             Vec::new()
@@ -1630,21 +2325,35 @@ pub fn request_sticker(
     None
 }
 
-async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
+async fn fetch_raw_bytes_result(src: &str, width: u32) -> api::PhotoFetchResult {
     if let Some(rest) = src.strip_prefix("data:image/") {
         if let Some((_, b64)) = rest.split_once(";base64,") {
-            return decode_base64_lenient(b64);
+            return match decode_base64_lenient(b64) {
+                Some(bytes) => api::PhotoFetchResult::Ok(bytes),
+                None => api::PhotoFetchResult::Failed,
+            };
         }
+        return api::PhotoFetchResult::Failed;
     }
     if src.starts_with("http://")
         || src.starts_with("https://")
         || src.starts_with("zasset://")
         || src.starts_with("/zasset/")
     {
-        return api::photo_thumb_bytes(src, width).await;
+        return api::photo_thumb_fetch(src, width).await;
     }
     let path = src.strip_prefix("file://").unwrap_or(src);
-    tokio::fs::read(path).await.ok()
+    match tokio::fs::read(path).await {
+        Ok(bytes) => api::PhotoFetchResult::Ok(bytes),
+        Err(_) => api::PhotoFetchResult::Failed,
+    }
+}
+
+async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
+    match fetch_raw_bytes_result(src, width).await {
+        api::PhotoFetchResult::Ok(bytes) => Some(bytes),
+        api::PhotoFetchResult::Expired | api::PhotoFetchResult::Failed => None,
+    }
 }
 
 fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String {
@@ -1659,6 +2368,10 @@ fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String
     if square_crop {
         let sq_tier = if width <= 160 { 128 } else { 256 };
         format!("sq{sq_tier}:{}:{norm}", rotate_deg % 360)
+    } else if width == COMPACT_CHAT_PREVIEW_WIDTH {
+        // Không chia sẻ bucket "s" với preview 360/480px: tránh cache nhỏ hơn
+        // chiếm chỗ ảnh chat cần đủ pixel vật lý.
+        format!("chat512:{}:{norm}", rotate_deg % 360)
     } else {
         format!("{}:{norm}", rotate_deg % 360)
     }
@@ -1667,6 +2380,280 @@ fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fail_backoff_is_tiered_short_then_full() {
+        assert_eq!(fail_backoff_secs(0), FIRST_FAIL_BACKOFF_SECS);
+        assert_eq!(fail_backoff_secs(1), FIRST_FAIL_BACKOFF_SECS);
+        assert_eq!(fail_backoff_secs(2), FAIL_BACKOFF_SECS);
+        assert_eq!(fail_backoff_secs(100), FAIL_BACKOFF_SECS);
+        assert_eq!(FIRST_FAIL_BACKOFF_SECS, 3);
+        assert_eq!(FAIL_BACKOFF_SECS, 10);
+    }
+
+    #[test]
+    fn semaphore_pools_are_separate_lanes() {
+        // Cả 3 làn Avatar/Media/LightboxHd dùng semaphore tách biệt nhau.
+        assert!(Arc::ptr_eq(
+            &semaphore_for_pool(Pool::Avatar),
+            &avatar_semaphore()
+        ));
+        assert!(Arc::ptr_eq(
+            &semaphore_for_pool(Pool::Media),
+            &chat_media_semaphore()
+        ));
+        assert!(Arc::ptr_eq(
+            &semaphore_for_pool(Pool::LightboxHd),
+            &lightbox_hd_semaphore()
+        ));
+        assert!(!Arc::ptr_eq(
+            &avatar_semaphore(),
+            &chat_media_semaphore()
+        ));
+        assert!(!Arc::ptr_eq(
+            &chat_media_semaphore(),
+            &lightbox_hd_semaphore()
+        ));
+        assert!(!Arc::ptr_eq(
+            &avatar_semaphore(),
+            &lightbox_hd_semaphore()
+        ));
+        assert!(avatar_semaphore().available_permits() <= 6);
+        assert!(chat_media_semaphore().available_permits() <= 8);
+        assert!(lightbox_hd_semaphore().available_permits() <= 4);
+    }
+
+    #[test]
+    fn expired_key_normalizes_signed_query_variants() {
+        let signed = "https://cdn.example.test/photo.jpg?key=abc&t=123&id=42&sig=xyz";
+        let resigned = "https://cdn.example.test/photo.jpg?id=42&token=zzz&expires=9";
+        assert_eq!(expired_key(signed), expired_key(resigned));
+        assert_eq!(expired_key(signed), api::img_cache_key(signed, 0));
+        // Khoá hết hạn không phụ thuộc width đích (luôn bucket orig).
+        assert_eq!(
+            expired_key("https://cdn.example.test/photo.jpg?id=42"),
+            "https://cdn.example.test/photo.jpg?id=42#orig"
+        );
+        // Nguồn không phải http(s): chỉ trim.
+        assert_eq!(expired_key("  data:image/png;base64,AA  "), "data:image/png;base64,AA");
+        assert_eq!(expired_key("/local/a.jpg"), "/local/a.jpg");
+    }
+
+    #[test]
+    fn mark_expired_caps_and_clears_at_limit() {
+        let mut set: HashSet<String> = HashSet::new();
+        mark_expired(&mut set, "k0".into());
+        assert!(set.contains("k0"));
+        for i in 1..MAX_EXPIRED_ENTRIES {
+            set.insert(format!("k{i}"));
+        }
+        assert_eq!(set.len(), MAX_EXPIRED_ENTRIES);
+        mark_expired(&mut set, "overflow".into());
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("overflow"));
+    }
+
+    #[test]
+    fn is_expired_and_clear_failed_for_roundtrip() {
+        let uniq = format!("{}-{}", std::process::id(), next_tick());
+        let src = format!("https://cdn.example.test/exp-{uniq}.jpg?key=aaa&id=7");
+        let resigned = format!("https://cdn.example.test/exp-{uniq}.jpg?id=7&sig=bbb");
+        assert!(!is_expired(&src));
+        assert!(!is_expired("   "));
+        let failed_key = make_key(&src, 0, 0, false);
+        let failed_key_signed = make_key(&resigned, 960, 0, false);
+        {
+            let mut g = cache().lock().unwrap();
+            mark_expired(&mut g.expired, expired_key(&src));
+            g.failed
+                .insert(failed_key.clone(), (std::time::Instant::now(), 1));
+            g.failed.insert(
+                failed_key_signed.clone(),
+                (std::time::Instant::now(), 1),
+            );
+        }
+        // Biến thể chữ ký khác vẫn nhận diện hết hạn.
+        assert!(is_expired(&resigned));
+        clear_failed_for(&src);
+        {
+            let g = cache().lock().unwrap();
+            assert!(!g.failed.contains_key(&failed_key));
+            assert!(!g.failed.contains_key(&failed_key_signed));
+        }
+        // Dọn khoá test khỏi cache toàn cục.
+        if let Ok(mut g) = cache().lock() {
+            g.expired.remove(&expired_key(&src));
+        }
+        assert!(!is_expired(&src));
+    }
+
+    fn encode_test_png(rgba: &RgbaImage) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let (w, h) = rgba.dimensions();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+        .unwrap();
+        png
+    }
+
+    #[test]
+    fn album_thumbnail_budget_keeps_portrait_albums_in_media_lru() {
+        let portrait = encode_test_png(&RgbaImage::from_pixel(
+            1080,
+            2400,
+            image::Rgba([20, 40, 60, 255]),
+        ));
+
+        // Mô phỏng cache cũ 480px: mỗi thumbnail chiếm khoảng 1,95 MiB.
+        // LRU tính ngân sách riêng cho từng URL dù fixture dùng lại Arc.
+        let old = decode_bytes_to_render_image_sized(&portrait, 480, 0).unwrap();
+        assert!(render_image_bytes(&old) > 1_900_000);
+        let mut old_pool = LruPool::new(MAX_MEDIA_ENTRIES, MAX_MEDIA_BYTES);
+        let mut dropped = Vec::new();
+        for i in 0..19 {
+            old_pool.insert(format!("old:{i}"), old.clone(), i, &mut dropped);
+        }
+        assert!(!dropped.is_empty());
+        assert!(old_pool.entries.len() < 19);
+
+        for count in [19, 20] {
+            for scale in [1.0, 2.0, 4.0] {
+                // Album rộng 368px: 19 ảnh có 4 ô lớn, 20 ảnh có 2 ô lớn.
+                let large_count = if count == 19 { 4 } else { 2 };
+                let large = AlbumThumbSize::for_tile(183.0 * scale, 156.0 * scale, count);
+                let small = AlbumThumbSize::for_tile(122.0 * scale, 124.0 * scale, count);
+                let large = decode_album_thumbnail(&portrait, large, 0).unwrap();
+                let small = decode_album_thumbnail(&portrait, small, 0).unwrap();
+
+                let mut pool = LruPool::new(MAX_MEDIA_ENTRIES, MAX_MEDIA_BYTES);
+                let mut dropped = Vec::new();
+                // Chừa chỗ ảnh tin nhắn lân cận; không chỉ thử cache rỗng.
+                let nearby = render_image_from_rgba(1024, 1024, vec![0; 4 * 1024 * 1024]).unwrap();
+                pool.insert("nearby".into(), nearby, 0, &mut dropped);
+                for i in 0..count {
+                    let img = if i < large_count { &large } else { &small };
+                    pool.insert(
+                        format!("album:{i}"),
+                        img.clone(),
+                        (i + 1) as u64,
+                        &mut dropped,
+                    );
+                }
+                assert!(pool.cur_bytes <= MAX_MEDIA_BYTES / 2 + 4 * 1024 * 1024);
+                assert!(
+                    dropped.is_empty(),
+                    "unexpected eviction at count={count}, scale={scale}"
+                );
+                assert_eq!(pool.entries.len(), count + 1);
+                // Mỗi lượt render lại phải trúng cache, không tạo vòng lặp miss/decode.
+                for repaint in 0..3 {
+                    for i in 0..count {
+                        assert!(pool
+                            .get(&format!("album:{i}"), (100 + repaint * count + i) as u64)
+                            .is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn album_thumbnail_crop_is_bounded_centered_rotation_aware_and_never_upscales() {
+        let mut portrait = RgbaImage::new(100, 200);
+        for (x, y, pixel) in portrait.enumerate_pixels_mut() {
+            *pixel = if (50..150).contains(&y) {
+                image::Rgba([200, x as u8, 15, 255])
+            } else {
+                image::Rgba([10, 20, 220, 255])
+            };
+        }
+        let png = encode_test_png(&portrait);
+        // MED-10: 80px lượng tử hoá lên bội số 32px → 96px.
+        let square = AlbumThumbSize::for_tile(80.0, 80.0, 2);
+        assert_eq!((square.width, square.height), (96, 96));
+        let img = decode_album_thumbnail(&png, square, 0).unwrap();
+        assert_eq!(img.size(0).width.0 as u32, 96);
+        assert_eq!(img.size(0).height.0 as u32, 96);
+        let pixels = img.as_bytes(0).unwrap();
+        // GPUI Cover căn giữa ô: giữ dải ở giữa, không ảnh hưởng ảnh gốc.
+        assert!(pixels.chunks_exact(4).all(|px| px[2] > 180 && px[0] < 25));
+        let rotated = decode_album_thumbnail(&png, square, 90).unwrap();
+        assert!(rotated
+            .as_bytes(0)
+            .unwrap()
+            .chunks_exact(4)
+            .all(|px| px[2] > 180 && px[0] < 25));
+
+        // MED-10: chiều cao 80px → 96px sau lượng tử hoá 32px.
+        let wide = AlbumThumbSize::for_tile(160.0, 80.0, 2);
+        assert_eq!((wide.width, wide.height), (160, 96));
+        let img = decode_album_thumbnail(&png, wide, 90).unwrap();
+        assert_eq!(img.size(0).width.0 as u32, 160);
+        assert_eq!(img.size(0).height.0 as u32, 96);
+
+        let tiny = encode_test_png(&RgbaImage::from_pixel(8, 16, image::Rgba([7, 8, 9, 255])));
+        let img = decode_album_thumbnail(&tiny, square, 0).unwrap();
+        assert_eq!(img.size(0).width.0 as u32, 8);
+        assert_eq!(img.size(0).height.0 as u32, 8);
+        assert!(decode_album_thumbnail(b"not an image", square, 0).is_none());
+
+        let original = decode_bytes_to_render_image(&png, 0).unwrap();
+        assert_eq!(original.size(0).width.0 as u32, 100);
+        assert_eq!(original.size(0).height.0 as u32, 200);
+    }
+
+    #[test]
+    fn album_thumb_size_quantized_to_32px_steps() {
+        // MED-10: lệch 1px khi kéo panel rơi vào cùng bậc 32px → cùng cache key.
+        let a = AlbumThumbSize::for_tile(122.0, 124.0, 20);
+        let b = AlbumThumbSize::for_tile(123.0, 125.0, 20);
+        let c = AlbumThumbSize::for_tile(127.0, 128.0, 20);
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!((a.width, a.height), (128, 128));
+        assert_eq!(a.width % 32, 0);
+        assert_eq!(a.height % 32, 0);
+        // Bước kế (129px) nhảy sang bậc 160px.
+        let d = AlbumThumbSize::for_tile(129.0, 124.0, 20);
+        assert_ne!(a, d);
+        // Cực tiểu/không vượt trần dù tile siêu nhỏ/lớn.
+        let tiny = AlbumThumbSize::for_tile(1.0, 1.0, 2);
+        assert_eq!((tiny.width, tiny.height), (32, 32));
+        let huge = AlbumThumbSize::for_tile(4000.0, 4000.0, 2);
+        assert!(huge.width <= 384 && huge.height <= 384);
+        assert_eq!(huge.width % 32, 0);
+        // LOW-03: request width của album lấy cạnh dài (ảnh dọc không mờ).
+        let tall = AlbumThumbSize {
+            width: 32,
+            height: 384,
+        };
+        assert_eq!(ImageRequest::Album(tall).width(), 384);
+    }
+
+    #[test]
+    fn album_thumbnail_keys_keep_crop_sizes_rotation_and_media_pools_separate() {
+        let url = "https://photo-stal.zadn.vn/image.jpg?key=old";
+        let a = AlbumThumbSize::for_tile(122.0, 124.0, 20);
+        let b = AlbumThumbSize::for_tile(244.0, 248.0, 20);
+        let c = AlbumThumbSize::for_tile(122.0, 174.0, 20);
+        let request = ImageRequest::Album(a);
+        let key = request.key(url, 0);
+        assert_eq!(request.pool(), Pool::Media);
+        assert_ne!(key, ImageRequest::Album(b).key(url, 0));
+        assert_ne!(key, ImageRequest::Album(c).key(url, 0));
+        assert_ne!(key, request.key(url, 90));
+        assert_ne!(key, make_key(url, 480, 0, false));
+        assert_ne!(key, make_key(url, 0, 0, false));
+        assert_eq!(
+            key,
+            request.key("https://photo-stal.zadn.vn/image.jpg?key=new", 0)
+        );
+    }
 
     #[test]
     fn decode_sized_caps_very_tall_screenshot_height() {
@@ -1709,6 +2696,113 @@ mod tests {
         assert!(g.media.cur_bytes <= 14 * 1024 * 1024 || g.media.entries.len() <= 1);
         assert!(g.avatars.entries.len() <= 256);
         assert!(g.avatars.cur_bytes <= 14 * 1024 * 1024 || g.avatars.entries.len() <= 1);
+    }
+
+    #[test]
+    fn lightbox_reopen_promote_rescues_inflight_task() {
+        // Mô phỏng: tác vụ phiên 1 đang tải key X (lb_gen cũ), đóng Lightbox
+        // (`release_after_lightbox`), mở lại và promote key X sang phiên mới.
+        let key = "rescue-lightbox-key";
+        let gen_before = LIGHTBOX_GEN.load(Ordering::SeqCst);
+        {
+            let mut g = cache().lock().unwrap();
+            g.inflight_lb_gen.insert(key.to_string(), gen_before);
+        }
+        release_after_lightbox();
+        let gen_after = LIGHTBOX_GEN.load(Ordering::SeqCst);
+        assert!(gen_after > gen_before);
+        // Chưa promote: tác vụ cũ bị coi là stale ở phiên mới.
+        assert!(lightbox_task_stale(Pool::LightboxHd, gen_after, gen_before));
+        // Promote khi mở lại: cập nhật gen hiệu lực -> không còn stale.
+        {
+            let mut g = cache().lock().unwrap();
+            g.inflight_lb_gen
+                .insert(key.to_string(), LIGHTBOX_GEN.load(Ordering::SeqCst));
+            let effective = g.inflight_lb_gen.get(key).copied().unwrap_or(gen_before);
+            assert_eq!(effective, gen_after);
+            assert!(!lightbox_task_stale(Pool::LightboxHd, gen_after, effective));
+            assert!(!lightbox_task_stale(Pool::Media, gen_after, gen_before));
+            remove_inflight_key(&mut g, key);
+            assert!(!g.inflight_lb_gen.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn jpeg_direct_bgra_decode_matches_reference_channel_order() {
+        use image::ImageEncoder as _;
+        // Màu không đối xứng R=220,G=40,B=15: nếu đảo nhầm R↔B test phải bắt được.
+        let rgb = image::RgbImage::from_pixel(16, 16, image::Rgb([220, 40, 15]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .write_image(&rgb, 16, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (w, h, bgra) = try_decode_jpeg_to_bgra(&jpeg).expect("zune-jpeg decode BGRA");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(bgra.len(), 16 * 16 * 4);
+        let (b, g, r, a) = (bgra[0], bgra[1], bgra[2], bgra[3]);
+        assert!(b < 40, "kênh B phải nhỏ (~15), got B={b}");
+        assert!(g >= 30 && g <= 55, "kênh G phải ~40, got G={g}");
+        assert!(r > 190, "kênh R phải lớn (~220), got R={r}");
+        assert_eq!(a, 255);
+    }
+
+    #[test]
+    fn resize_u8x4_simd_preserves_dimensions_and_color() {
+        let src_px = [200u8, 40, 15, 255];
+        let mut src = Vec::with_capacity(200 * 100 * 4);
+        for _ in 0..200 * 100 {
+            src.extend_from_slice(&src_px);
+        }
+        for fast in [true, false] {
+            let out = resize_u8x4_simd(200, 100, &src, 50, 25, fast)
+                .expect("resize_u8x4_simd phải thành công");
+            assert_eq!(out.len(), 50 * 25 * 4, "fast_bilinear={fast}");
+            for px in out.chunks_exact(4) {
+                assert!((i32::from(px[0]) - 200).abs() <= 2, "R lệch: {px:?}");
+                assert!((i32::from(px[1]) - 40).abs() <= 2, "G lệch: {px:?}");
+                assert!((i32::from(px[2]) - 15).abs() <= 2, "B lệch: {px:?}");
+                assert_eq!(px[3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_decode_budget_rejects_oversized_pixel_counts() {
+        // 64M pixel × 4 byte = 256 MiB là trần; đúng trần vẫn qua, vượt là chối.
+        assert!(jpeg_dims_within_decode_budget(8000, 8000));
+        assert!(jpeg_dims_within_decode_budget(16, 16));
+        assert!(!jpeg_dims_within_decode_budget(8001, 8000));
+        assert!(!jpeg_dims_within_decode_budget(16384, 16384));
+        assert!(!jpeg_dims_within_decode_budget(usize::MAX, 2));
+        // Giải mã thật từ chối ảnh vượt trần qua cùng helper (header lạ → None).
+        let mut fake = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        fake.extend_from_slice(&[0u8; 32]);
+        assert!(try_decode_jpeg_to_bgra(&fake).is_none());
+    }
+
+    #[test]
+    fn resize_u8x4_simd_rejects_zero_and_short_buffers() {
+        let src = vec![7u8; 4 * 4 * 4];
+        assert!(resize_u8x4_simd(0, 0, &src, 2, 2, true).is_none());
+        assert!(resize_u8x4_simd(4, 4, &src, 0, 0, true).is_none());
+        // Buffer nguồn thiếu byte so với khai báo kích thước.
+        assert!(resize_u8x4_simd(4, 4, &src[..8], 2, 2, true).is_none());
+        // Buffer đích tràn số khi nhân kích thước.
+        assert!(resize_u8x4_simd(1, 1, &[0u8; 4], u32::MAX, u32::MAX, true).is_none());
+    }
+
+    #[test]
+    fn lightbox_slide_gen_bumps_and_cancels_stale_prefetch_semantics() {
+        let before = current_lightbox_slide_gen();
+        let bumped = bump_lightbox_slide_gen();
+        assert!(bumped > before);
+        assert_eq!(current_lightbox_slide_gen(), bumped);
+        assert_eq!(MAX_LIGHTBOX_ENTRIES, 6);
+        assert_eq!(MAX_LIGHTBOX_BYTES, 128 * 1024 * 1024);
+        release_after_lightbox();
+        let g = cache().lock().unwrap();
+        assert_eq!(g.lightbox_hd.entries.len(), 0);
+        assert_eq!(g.lightbox_hd.cur_bytes, 0);
     }
 
     #[test]
@@ -1848,5 +2942,163 @@ mod tests {
         assert!(light[4] < light[8] && light[8] < light[12]);
         // Chế độ tối nâng nhẹ gamma cho tim đỏ so với chế độ sáng.
         assert!(dark[8] > light[8]);
+    }
+
+    #[test]
+    fn compact_chat_preview_has_distinct_cache_key() {
+        let url = "https://photo.example.zadn.vn/chat/test.png?t=1";
+        let signed_again = "https://photo.example.zadn.vn/chat/test.png?t=2";
+        let compact = make_key(url, COMPACT_CHAT_PREVIEW_WIDTH, 0, false);
+        for width in [0, 128, 360, 480, 560, 960] {
+            assert_ne!(compact, make_key(url, width, 0, false));
+        }
+        assert_eq!(
+            compact,
+            make_key(signed_again, COMPACT_CHAT_PREVIEW_WIDTH, 0, false),
+        );
+        assert_ne!(
+            compact,
+            make_key(url, COMPACT_CHAT_PREVIEW_WIDTH, 90, false)
+        );
+        assert_ne!(compact, make_key(url, COMPACT_CHAT_PREVIEW_WIDTH, 0, true));
+        assert_eq!(pool_for(COMPACT_CHAT_PREVIEW_WIDTH, false), Pool::Media);
+        // Cả file nội bộ và URL dùng đúng tier riêng.
+        assert_ne!(
+            make_key("/fake/photo.png", COMPACT_CHAT_PREVIEW_WIDTH, 0, false),
+            make_key("/fake/photo.png", 480, 0, false),
+        );
+    }
+
+    /// So sánh lạnh/ấm một chu kỳ chuyển qua 5 hội thoại độc lập, mỗi hội thoại
+    /// có 2 ảnh dọc. Dùng đúng request_image, đọc file local và LRU thật;
+    /// không kết nối CDN hoặc tài khoản. Chạy riêng vì cache là global.
+    #[test]
+    #[ignore = "benchmark độc lập: cargo test benchmark_standalone_photo_revisits -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_standalone_photo_revisits() {
+        use image::ImageEncoder as _;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!(
+            "zalux-photo-bench-{}-{}",
+            std::process::id(),
+            next_tick(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let image = RgbaImage::from_fn(1080, 2400, |x, y| {
+            image::Rgba([
+                ((x + 3 * y) % 251) as u8,
+                ((2 * x + y) % 241) as u8,
+                ((x / 11 + y / 13) % 239) as u8,
+                255,
+            ])
+        });
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(&image, 1080, 2400, image::ExtendedColorType::Rgba8)
+        .unwrap();
+        let sources: Vec<String> = (0..10)
+            .map(|i| {
+                let path = root.join(format!("photo-{i}.png"));
+                std::fs::write(&path, &png).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        for width in [960, COMPACT_CHAT_PREVIEW_WIDTH] {
+            // Có 3 lượt độc lập để giảm ảnh hưởng warm-up của OS/file cache.
+            for run in 0..3 {
+                clear_cache();
+                let mut results = Vec::new();
+                for cycle in 0..2 {
+                    let start = Instant::now();
+                    let mut hits = 0;
+                    let mut max_entries = 0;
+                    let mut max_bytes = 0;
+                    let mut decoded_dims = (0, 0);
+                    for group in sources.chunks(2) {
+                        let (tx, rx) = mpsc::channel();
+                        let mut pending = 0;
+                        for src in group {
+                            let done = tx.clone();
+                            if request_image(src.clone(), width, 0, move |_| {
+                                let _ = done.send(());
+                            })
+                            .is_some()
+                            {
+                                hits += 1;
+                            } else {
+                                pending += 1;
+                            }
+                        }
+                        drop(tx);
+                        for _ in 0..pending {
+                            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }
+                        for src in group {
+                            // Hai ảnh đang hiển thị phải nằm trong cache sau tải.
+                            let cached =
+                                get_cached(src, width, 0).expect("visible thumbnail ready");
+                            let sz = cached.size(0);
+                            assert!(sz.width.0 == width as i32 && sz.height.0 > 0);
+                            decoded_dims = (sz.width.0, sz.height.0);
+                        }
+                        {
+                            let g = cache().lock().unwrap();
+                            max_entries = max_entries.max(g.media.entries.len());
+                            max_bytes = max_bytes.max(g.media.cur_bytes);
+                        }
+                        // Benchmark headless không upload GPU; giải phóng các Arc đã evict.
+                        if let Some(q) = PENDING_DROPS.get() {
+                            q.lock().unwrap().clear();
+                        }
+                    }
+                    let elapsed = start.elapsed().as_secs_f64() * 1e3;
+                    eprintln!("preview={width} run={run} cycle={cycle} hits={hits}/10 ms={elapsed:.2} entries={max_entries} bytes={max_bytes} dims={}x{}", decoded_dims.0, decoded_dims.1);
+                    results.push(hits);
+                }
+                if width == 960 {
+                    assert_eq!(results[1], 0);
+                } else {
+                    assert_eq!(results[1], 10);
+                }
+            }
+        }
+        // Hai ảnh decode thực ở hai tier; mô phỏng downscale về cùng khung
+        // vật lý (tỉ lệ gốc 1080/2400, Cover không cần crop). Đây là phép so
+        // pixel phần mềm, không phải screenshot GPUI/GPU.
+        let old = decode_bytes_to_render_image_sized(&png, 960, 0).unwrap();
+        let compact =
+            decode_bytes_to_render_image_sized(&png, COMPACT_CHAT_PREVIEW_WIDTH, 0).unwrap();
+        let display_sample = |decoded: &RenderImage, w, h| {
+            let sz = decoded.size(0);
+            let rgba = RgbaImage::from_raw(
+                sz.width.0 as u32,
+                sz.height.0 as u32,
+                decoded.as_bytes(0).unwrap().to_vec(),
+            )
+            .unwrap();
+            image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle)
+        };
+        for (w, h) in [(252, 560), (504, 1120)] {
+            let old_display = display_sample(&old, w, h);
+            let compact_display = display_sample(&compact, w, h);
+            let mae = old_display
+                .pixels()
+                .zip(compact_display.pixels())
+                .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
+                .sum::<u64>() as f64
+                / f64::from(w * h * 3);
+            eprintln!("software display {w}x{h}: mean channel delta={mae:.4}/255");
+        }
+        clear_cache();
+        if let Some(q) = PENDING_DROPS.get() {
+            q.lock().unwrap().clear();
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

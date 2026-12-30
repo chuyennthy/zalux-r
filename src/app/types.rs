@@ -2650,6 +2650,7 @@ pub fn is_video_media_url(url: &str) -> bool {
     let path = low.split('?').next().unwrap_or(&low);
     low.contains("video-stal")
         || low.contains(".dlmd.me/")
+        || low.contains(".mdchat.me/")
         || low.contains("zalo-video")
         || path.ends_with(".mp4")
         || path.ends_with(".mov")
@@ -2735,6 +2736,8 @@ pub enum AppEvent {
     ScrollSidebarTop,
     LoggedInChanged(bool),
     FocusMainWindow,
+    /// Yêu cầu đưa cửa sổ xem media hiện có lên trước khi người dùng mở media lần nữa.
+    FocusLightboxWindow { session_gen: u64 },
     TrayUnavailable,
     QuitApp,
     SyncIncomingCallWindow(Option<IncomingPopupState>),

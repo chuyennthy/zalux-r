@@ -4750,6 +4750,82 @@ pub async fn export_media_to_path(
     Ok(path.to_string_lossy().to_string())
 }
 
+/// Xuất media/tệp ra đường dẫn đích với trần cứng dung lượng (`None` = không trần).
+/// Lỗi vượt trần giữ nguyên mã `"bỏ qua tự tải (quá 20 MiB)"` để caller phân loại skip.
+pub async fn export_media_to_path_capped(
+    thread_id: &str,
+    url: &str,
+    dest_path: &std::path::Path,
+    max_bytes: Option<u64>,
+) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Tin nhắn không có link để tải".into());
+    }
+    let path = core()
+        .export_media_to_path_capped(thread_id, url, dest_path, max_bytes)
+        .await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Lỗi probe thuộc nhóm hết hạn trên máy chủ (M12): nhận diện mã
+/// `media_expired` và diễn đạt hết hạn/expired kể cả viết HOA tiếng Việt.
+fn is_media_probe_expired_error(e: &str) -> bool {
+    let low = e.to_lowercase();
+    e == "media_expired"
+        || low.contains("media_expired")
+        || low.contains("hết hạn")
+        || low.contains("expired")
+}
+
+fn empty_media_url_message(lang: crate::i18n::Lang) -> &'static str {
+    crate::i18n::t(
+        lang,
+        "Tin nhắn không có link để tải",
+        "This message has no download link",
+    )
+}
+
+fn media_probe_expired_message(lang: crate::i18n::Lang) -> &'static str {
+    crate::i18n::t(
+        lang,
+        "Tệp không còn trên máy chủ Zalo (đã hết hạn hoặc bị xoá), không thể tải về",
+        "File is no longer on Zalo servers (expired or deleted), cannot be downloaded",
+    )
+}
+
+/// Probe media còn sống hay không (Range/HEAD) trước khi mở Save As,
+/// dịch lỗi hết hạn / thiếu link sang song ngữ cho toast.
+pub async fn check_media_available(url: &str, name_hint: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(empty_media_url_message(crate::i18n::current()).to_string());
+    }
+    match core().check_media_available(url, name_hint).await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if is_media_probe_expired_error(&e) {
+                Err(media_probe_expired_message(crate::i18n::current()).to_string())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Lấy `Content-Length` tổng (nếu suy ra được) qua cùng probe Range/HEAD,
+/// phục vụ giới hạn tự tải tệp ≤ 20 MiB.
+pub async fn probe_media_content_length(
+    url: &str,
+    name_hint: &str,
+) -> Result<Option<u64>, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(empty_media_url_message(crate::i18n::current()).to_string());
+    }
+    core().check_media_available(url, name_hint).await
+}
+
 /// Đề xuất tên tệp không trùng (`ten (1).ext`, `ten (2).ext`…) trong thư mục tải xuống mặc định.
 pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> String {
     zalo_app::media::next_available_download_path(dir, desired_name)
@@ -6418,11 +6494,8 @@ pub async fn upload_group_avatar(gid: &str, path: &str) -> Result<String, String
 // Panel thông tin
 // ---------------------------------------------------------------------------
 
-pub async fn media(tid: &str) -> Media {
-    let Ok(v) = core().thread_media(tid).await else {
-        return Media::default();
-    };
-    let photos = arr_of(&v, "photos")
+fn media_from_value(v: &Value) -> Media {
+    let photos = arr_of(v, "photos")
         .iter()
         .map(|p| MediaPhoto {
             url: str_of(p, "url"),
@@ -6434,7 +6507,7 @@ pub async fn media(tid: &str) -> Media {
             cli_id: str_of(p, "cli_id"),
         })
         .collect();
-    let files = arr_of(&v, "files")
+    let files = arr_of(v, "files")
         .iter()
         .map(|f| MediaFile {
             title: str_of(f, "title"),
@@ -6449,7 +6522,7 @@ pub async fn media(tid: &str) -> Media {
             cli_id: str_of(f, "cli_id"),
         })
         .collect();
-    let links = arr_of(&v, "links")
+    let links = arr_of(v, "links")
         .iter()
         .map(|l| MediaLink {
             url: str_of(l, "url"),
@@ -6461,7 +6534,14 @@ pub async fn media(tid: &str) -> Media {
             cli_id: str_of(l, "cli_id"),
         })
         .collect();
-    let media = Media { photos, files, links };
+    Media { photos, files, links }
+}
+
+pub async fn media(tid: &str) -> Media {
+    let Ok(v) = core().thread_media(tid).await else {
+        return Media::default();
+    };
+    let media = media_from_value(&v);
     if let Ok(mut map) = thread_media_cache().lock() {
         if map.len() >= 12 && !map.contains_key(tid) {
             map.clear();
@@ -6469,6 +6549,15 @@ pub async fn media(tid: &str) -> Media {
         map.insert(tid.to_string(), media.clone());
     }
     media
+}
+
+/// Bản rút gọn tức thì cho lần mở InfoPanel đầu tiên (24 ảnh + 6 tệp, không link).
+/// Không ghi đè `thread_media_cache` để lần mở sau vẫn đủ tổng số đầy đủ.
+pub async fn media_preview(tid: &str) -> Media {
+    let Ok(v) = core().thread_media_preview(tid, 24, 6).await else {
+        return Media::default();
+    };
+    media_from_value(&v)
 }
 
 pub async fn get_auto_delete_ttl(tid: &str) -> i64 {
@@ -7938,27 +8027,67 @@ pub fn thumbs_dir() -> Option<std::path::PathBuf> {
     zalo_app::default_data_dir().ok().map(|d| d.join("thumbs"))
 }
 
+/// Kết quả tải ảnh phân biệt rõ "hết hạn trên máy chủ" với lỗi thoáng qua
+/// để `media_cache` hiển thị trạng thái hết hạn thay vì treo "Đang tải ảnh…".
+#[derive(Debug, PartialEq)]
+pub enum PhotoFetchResult {
+    Ok(Vec<u8>),
+    Expired,
+    Failed,
+}
+
 /// Lấy byte ảnh gốc tối ưu tốc độ (zero re-encode) từ cache đĩa hoặc tải qua `AppCore::photo_raw`.
-/// Tham số `_width` giữ nguyên chữ ký tương thích; việc scale theo cỡ đích do `media_cache` thực hiện
+/// `width` trong 1..=160 dùng cache đĩa `-t256.jpg`; việc scale theo cỡ đích do `media_cache` thực hiện
 /// 1 lượt duy nhất trong RAM (và giữ 100% độ phân giải gốc khi `width == 0`).
-pub async fn photo_thumb_bytes(url: &str, _width: u32) -> Option<Vec<u8>> {
+pub async fn photo_thumb_fetch(url: &str, width: u32) -> PhotoFetchResult {
     let url = url.trim();
     if url.is_empty() || url.split('?').next().unwrap_or(url).ends_with("/default") {
-        return None;
+        return PhotoFetchResult::Failed;
     }
     if let Some(name) = url
         .strip_prefix("zasset://localhost/thumb/")
         .or_else(|| url.strip_prefix("/zasset/thumb/"))
     {
         if let Some(dir) = thumbs_dir() {
-            return tokio::fs::read(dir.join(name)).await.ok();
+            return match tokio::fs::read(dir.join(name)).await {
+                Ok(bytes) => PhotoFetchResult::Ok(bytes),
+                Err(_) => PhotoFetchResult::Failed,
+            };
         }
-        return None;
+        return PhotoFetchResult::Failed;
     }
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return None;
+        return PhotoFetchResult::Failed;
     }
-    core().photo_raw(url).await.ok()
+    // Thumbnail nhỏ (InfoPanel/filmstrip 160px, avatar): cache đĩa `-t256.jpg` 6–12 KB;
+    // cỡ lớn (Lightbox HD 0, preview 480/512/640/960): giữ nguyên byte gốc `photo_raw`.
+    let fetched = if width > 0 && width <= 160 {
+        core().photo_thumb_small_raw(url).await
+    } else {
+        core().photo_raw(url).await
+    };
+    match fetched {
+        Ok(bytes) => PhotoFetchResult::Ok(bytes),
+        Err(e) => photo_fetch_result_for_error(&e),
+    }
+}
+
+/// Định tuyến lỗi tải ảnh (M12): chỉ lỗi hết hạn mới thành `Expired`
+/// (hiển thị nhãn hết hạn), mọi lỗi khác là `Failed` thoáng qua.
+fn photo_fetch_result_for_error(e: &str) -> PhotoFetchResult {
+    if e == "media_expired" || e.contains("media_expired") {
+        PhotoFetchResult::Expired
+    } else {
+        PhotoFetchResult::Failed
+    }
+}
+
+/// Tương thích ngược 100% cho mọi caller cũ: chỉ `Ok` mới trả `Some`.
+pub async fn photo_thumb_bytes(url: &str, width: u32) -> Option<Vec<u8>> {
+    match photo_thumb_fetch(url, width).await {
+        PhotoFetchResult::Ok(bytes) => Some(bytes),
+        PhotoFetchResult::Expired | PhotoFetchResult::Failed => None,
+    }
 }
 
 fn send2me_id_cache() -> &'static Mutex<Option<(u64, Option<String>)>> {
@@ -11889,5 +12018,69 @@ mod tests {
             localize_send_error_for("file_too_large:abc:def".into(), Lang::Vi),
             "file_too_large:abc:def"
         );
+    }
+
+    #[test]
+    fn media_probe_empty_url_message_is_bilingual() {
+        // M12: URL rỗng → thông báo thiếu link song ngữ Vi/En.
+        use crate::i18n::Lang;
+        assert_eq!(
+            empty_media_url_message(Lang::Vi),
+            "Tin nhắn không có link để tải"
+        );
+        assert_eq!(
+            empty_media_url_message(Lang::En),
+            "This message has no download link"
+        );
+    }
+
+    #[test]
+    fn media_probe_expired_error_classification_is_bilingual() {
+        // M12: phân loại lỗi hết hạn + thông điệp song ngữ tương ứng.
+        use crate::i18n::Lang;
+        assert!(is_media_probe_expired_error("media_expired"));
+        assert!(is_media_probe_expired_error("lỗi media_expired: photo"));
+        assert!(is_media_probe_expired_error("Tệp đã hết hạn"));
+        assert!(is_media_probe_expired_error("ĐÃ HẾT HẠN"));
+        assert!(is_media_probe_expired_error("Expired: photo gone"));
+        assert!(is_media_probe_expired_error("file expired on server"));
+        assert!(!is_media_probe_expired_error("http_error"));
+        assert!(!is_media_probe_expired_error("HTTP 502 Bad Gateway"));
+        assert!(!is_media_probe_expired_error("connection reset by peer"));
+        assert_eq!(
+            media_probe_expired_message(Lang::Vi),
+            "Tệp không còn trên máy chủ Zalo (đã hết hạn hoặc bị xoá), không thể tải về"
+        );
+        assert_eq!(
+            media_probe_expired_message(Lang::En),
+            "File is no longer on Zalo servers (expired or deleted), cannot be downloaded"
+        );
+    }
+
+    #[test]
+    fn photo_fetch_error_routing_expired_vs_failed() {
+        // M12: chỉ `media_expired` → Expired, còn lại → Failed (thử lại được).
+        assert_eq!(
+            photo_fetch_result_for_error("media_expired"),
+            PhotoFetchResult::Expired
+        );
+        assert_eq!(
+            photo_fetch_result_for_error("photo_raw: media_expired"),
+            PhotoFetchResult::Expired
+        );
+        assert_eq!(
+            photo_fetch_result_for_error("http_error"),
+            PhotoFetchResult::Failed
+        );
+        assert_eq!(
+            photo_fetch_result_for_error("HTTP 503"),
+            PhotoFetchResult::Failed
+        );
+        assert_eq!(photo_fetch_result_for_error(""), PhotoFetchResult::Failed);
+        // Biến thể Ok giữ nguyên bytes (routing phía thành công không đổi).
+        match PhotoFetchResult::Ok(vec![1, 2, 3]) {
+            PhotoFetchResult::Ok(bytes) => assert_eq!(bytes, vec![1, 2, 3]),
+            other => panic!("kỳ vọng Ok, got {other:?}"),
+        }
     }
 }

@@ -224,6 +224,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ.
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
             chat_actions::hydrate_saved_files_async(store.clone(), cx).await;
+            chat_actions::hydrate_auto_download_threads_async(store.clone(), cx).await;
             cx.update(|cx| {
                 if store.read(cx).logged_in {
                     load_emoji(store.clone(), cx);
@@ -364,6 +365,7 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
         s.sync_msg.clear();
         s.sync_progress = SyncProgress::default();
         s.logout_confirm = false;
+        s.auto_download_threads.clear();
         s.reset_account_session_state();
         s.rail_tab = 0;
         s.side_tab = 0;
@@ -1167,8 +1169,10 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     load_me(store.clone(), cx);
     chat_actions::load_threads(store.clone(), cx);
     let store_saved = store.clone();
+    let store_auto = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         chat_actions::hydrate_saved_files_async(store_saved, cx).await;
+        chat_actions::hydrate_auto_download_threads_async(store_auto, cx).await;
     })
     .detach();
 }
@@ -1897,7 +1901,7 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 
 /// Có bắn desktop notification/âm báo cho tin nhắn đến này không (#197):
 /// chỉ khi là tin CỦA NGƯỜI KHÁC, app không khoá, không phải offline replay
-/// (WS `cmd 510..=529`), chưa được đọc ở thiết bị khác (`already_seen`), và
+/// (cờ `replay` từ backend), chưa được đọc ở thiết bị khác (`already_seen`), và
 /// là tin mới nhất của hội thoại. Tin replay/đã xem vẫn lưu DB + cập nhật
 /// danh sách/unread cục bộ như cũ, chỉ không spam thông báo lúc khởi động.
 pub(crate) fn should_notify_incoming_message(
@@ -1978,6 +1982,16 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let app_locked = store.read(cx).app_lock.locked();
+            // Tự tải tệp mới (#263-1): chỉ tin realtime chưa xem, hội thoại đã
+            // bật; kiểm tra kỹ trong `maybe_auto_download_incoming_file`.
+            chat_actions::maybe_auto_download_incoming_file(
+                store.clone(),
+                tid.clone(),
+                &m,
+                is_replay,
+                already_seen,
+                cx,
+            );
             if should_notify_incoming_message(
                 m.mine,
                 app_locked,
@@ -2400,6 +2414,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
         }
         "clear_unread" => {
+            #[cfg(target_os = "macos")]
+            crate::system::notification::dismiss_read_threads([tid.as_str()]);
             store.update(cx, |s, cx| {
                 let mut changed = s.clear_unread_mention(&tid);
                 for th in s.threads.iter_mut() {
@@ -3794,7 +3810,7 @@ mod should_notify_incoming_message_tests {
         assert!(!should_notify_incoming_message(true, false, false, false, true));
         // App đang khoá.
         assert!(!should_notify_incoming_message(false, true, false, false, true));
-        // Offline replay (cmd 510..=529) lúc khởi động.
+        // Offline replay (vd. queue cmd 510/511) lúc khởi động.
         assert!(!should_notify_incoming_message(false, false, true, false, true));
         // Đã đọc trên thiết bị khác.
         assert!(!should_notify_incoming_message(false, false, false, true, true));

@@ -36,7 +36,7 @@ pub fn tokio_rt() -> &'static tokio::runtime::Runtime {
     TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
-            .max_blocking_threads(12)
+            .max_blocking_threads(16)
             .thread_keep_alive(std::time::Duration::from_secs(15))
             .enable_all()
             .build()
@@ -509,6 +509,254 @@ pub fn write_clipboard_image(image: &gpui::Image) -> Option<String> {
     write_paste_file_with_ext(&bytes, ext).map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Chạy lệnh con (chỉ `wl-paste`/`xclip`) với timeout cứng: đọc stdout/stderr
+/// trên thread phụ để pipe đầy không nghẽn, poll `try_wait` mỗi 10ms,
+/// quá hạn thì kill + wait và trả `None` — clipboard owner treo không bao
+/// giờ khoá worker thread. Chỉ gọi từ luồng nền (`spawn_blocking`).
+#[cfg(target_os = "linux")]
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    // MED-09: chủ clipboard lỗi không được đẩy stdout/stderr vô hạn gây OOM.
+    const MAX_CLIPBOARD_PIPE_BYTES: u64 = 64 * 1024 * 1024;
+    let stdout_pipe = child.stdout.take()?;
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(MAX_CLIPBOARD_PIPE_BYTES).read_to_end(&mut buf);
+        buf
+    });
+    let stderr_pipe = child.stderr.take()?;
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.take(MAX_CLIPBOARD_PIPE_BYTES).read_to_end(&mut buf);
+        buf
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub fn normalize_clipboard_plain_text(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('\r') {
+        return Some(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pick_wayland_text_mime(types: &str) -> Option<&str> {
+    const PREFERRED: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ];
+    let lines: Vec<&str> = types
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for pref in PREFERRED {
+        if let Some(found) = lines.iter().copied().find(|line| line.eq_ignore_ascii_case(pref)) {
+            return Some(found);
+        }
+    }
+    lines
+        .into_iter()
+        .find(|line| line.to_ascii_lowercase().starts_with("text/plain"))
+}
+
+/// Wayland vừa báo danh sách MIME không rỗng nhưng không có MIME text
+/// (vd. người dùng vừa copy ảnh `image/png`): clipboard hiện hành là phi-văn-bản,
+/// tuyệt đối không rơi xuống `arboard` XWayland để lấy text cũ (MED-09).
+#[cfg(any(target_os = "linux", test))]
+fn wayland_types_signal_non_text_clipboard(types: &str) -> bool {
+    !types.trim().is_empty() && pick_wayland_text_mime(types).is_none()
+}
+
+/// Chuẩn hoá bytes từ clipboard quảng bá `image/png`: PNG đúng magic giữ
+/// nguyên; dữ liệu khác thử giải mã rồi mã hoá lại PNG; rác rưởi → `None`
+/// (MED-09 — điều kiện cũ `starts_with(PNG) || !is_empty()` luôn đúng).
+#[cfg(any(target_os = "linux", test))]
+fn clipboard_png_bytes_normalized(
+    bytes: &[u8],
+) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(std::borrow::Cow::Borrowed(bytes));
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(std::borrow::Cow::Owned(out.into_inner()))
+}
+
+/// Chọn target ưu tiên từ `xclip -t TARGETS` (X11): `text/uri-list` trước, rồi `image/png`.
+#[cfg(any(target_os = "linux", test))]
+fn pick_x11_media_target(targets: &str) -> Option<&'static str> {
+    let has = |want: &str| {
+        targets
+            .lines()
+            .map(str::trim)
+            .any(|line| line.eq_ignore_ascii_case(want))
+    };
+    if has("text/uri-list") {
+        Some("text/uri-list")
+    } else if has("image/png") {
+        Some("image/png")
+    } else {
+        None
+    }
+}
+
+/// Đọc plain-text từ clipboard trên luồng nền (KHÔNG nhận `&mut gpui::App`):
+/// Wayland qua `wl-paste` có timeout, X11 qua `arboard` rồi `xclip`,
+/// Windows/macOS qua `arboard`; cuối cùng fallback text GPUI đã chụp trước.
+pub fn read_clipboard_plain_text_blocking(gpui_fallback: Option<String>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        use std::time::Duration;
+        let on_wayland = wayland_session();
+        let arboard_text = |fallback: &Option<String>| -> Option<String> {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                if let Ok(text) = clipboard.get_text() {
+                    if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                        return Some(normalized);
+                    }
+                }
+            }
+            fallback
+                .as_deref()
+                .and_then(normalize_clipboard_plain_text)
+        };
+        if on_wayland {
+            let listed = run_command_with_timeout(
+                Command::new("wl-paste").arg("--list-types"),
+                Duration::from_millis(1500),
+            );
+            if let Some(list) = listed.filter(|o| o.status.success()) {
+                let types = String::from_utf8_lossy(&list.stdout);
+                if let Some(mime) = pick_wayland_text_mime(&types) {
+                    let mime_owned = mime.to_string();
+                    let read = run_command_with_timeout(
+                        Command::new("wl-paste")
+                            .args(["--no-newline", "--type"])
+                            .arg(&mime_owned),
+                        Duration::from_millis(1500),
+                    );
+                    if let Some(out) = read.filter(|o| o.status.success()) {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                            return Some(normalized);
+                        }
+                    }
+                } else if wayland_types_signal_non_text_clipboard(&types) {
+                    // MED-09: Wayland đang giữ nội dung phi-text (vd. ảnh vừa
+                    // copy) — trả None, không lấy text cũ qua XWayland/arboard.
+                    // Chỉ fallback arboard khi wl-paste lỗi/rỗng (nhánh dưới).
+                    return None;
+                }
+            }
+            return arboard_text(&gpui_fallback);
+        }
+        // Linux X11: arboard trước, rồi xclip UTF8_STRING / STRING.
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(text) = clipboard.get_text() {
+                if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                    return Some(normalized);
+                }
+            }
+        }
+        for target in ["UTF8_STRING", "STRING"] {
+            let out = run_command_with_timeout(
+                Command::new("xclip")
+                    .args(["-selection", "clipboard", "-o", "-t", target]),
+                Duration::from_millis(1500),
+            );
+            if let Some(out) = out.filter(|o| o.status.success()) {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                    return Some(normalized);
+                }
+            }
+        }
+        return gpui_fallback
+            .as_deref()
+            .and_then(normalize_clipboard_plain_text);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(text) = clipboard.get_text() {
+                if let Some(normalized) = normalize_clipboard_plain_text(&text) {
+                    return Some(normalized);
+                }
+            }
+        }
+        gpui_fallback
+            .as_deref()
+            .and_then(normalize_clipboard_plain_text)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        gpui_fallback
+            .as_deref()
+            .and_then(normalize_clipboard_plain_text)
+    }
+}
+
 /// Đọc ảnh hoặc danh sách file từ clipboard (hỗ trợ Wayland `wl-paste` / `arboard`).
 pub fn read_clipboard_media() -> Option<Vec<String>> {
     // 1. Linux Wayland: ưu tiên `wl-paste` (`text/uri-list` rồi `image/png`)
@@ -522,27 +770,34 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
             .map(|v| !v.is_empty())
             .unwrap_or(false);
         if on_wayland {
-            if let Ok(out) = Command::new("wl-paste").args(["--list-types"]).output() {
-                if out.status.success() {
-                    let types = String::from_utf8_lossy(&out.stdout);
-                    if types.lines().any(|l| l.trim() == "text/uri-list") {
-                        if let Ok(uri_out) =
-                            Command::new("wl-paste").args(["--type", "text/uri-list"]).output()
-                        {
-                            let paths = parse_uri_list(&String::from_utf8_lossy(&uri_out.stdout));
-                            if !paths.is_empty() {
-                                return Some(paths);
-                            }
+            let listed = run_command_with_timeout(
+                Command::new("wl-paste").arg("--list-types"),
+                std::time::Duration::from_millis(1500),
+            );
+            if let Some(out) = listed.filter(|o| o.status.success()) {
+                let types = String::from_utf8_lossy(&out.stdout);
+                if types.lines().any(|l| l.trim() == "text/uri-list") {
+                    let uri_out = run_command_with_timeout(
+                        Command::new("wl-paste").args(["--type", "text/uri-list"]),
+                        std::time::Duration::from_millis(1500),
+                    );
+                    if let Some(uri_out) = uri_out.filter(|o| o.status.success()) {
+                        let paths = parse_uri_list(&String::from_utf8_lossy(&uri_out.stdout));
+                        if !paths.is_empty() {
+                            return Some(paths);
                         }
                     }
-                    if types.lines().any(|l| l.trim() == "image/png") {
-                        if let Ok(img_out) =
-                            Command::new("wl-paste").args(["--type", "image/png"]).output()
-                        {
-                            if !img_out.stdout.is_empty() {
-                                if let Some(path) = write_paste_file(&img_out.stdout) {
-                                    return Some(vec![path.to_string_lossy().into_owned()]);
-                                }
+                }
+                if types.lines().any(|l| l.trim() == "image/png") {
+                    let img_out = run_command_with_timeout(
+                        Command::new("wl-paste").args(["--type", "image/png"]),
+                        std::time::Duration::from_millis(1500),
+                    );
+                    if let Some(img_out) = img_out.filter(|o| o.status.success()) {
+                        // MED-09: chỉ nhận PNG hợp lệ/chuẩn hoá được trước khi ghi `.png`.
+                        if let Some(png) = clipboard_png_bytes_normalized(&img_out.stdout) {
+                            if let Some(path) = write_paste_file(&png) {
+                                return Some(vec![path.to_string_lossy().into_owned()]);
                             }
                         }
                     }
@@ -575,6 +830,60 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
                     if let Some(path) = write_paste_file(png.get_ref()) {
                         return Some(vec![path.to_string_lossy().into_owned()]);
                     }
+                }
+            }
+        }
+    }
+    // 4. Linux X11 (#258): arboard không có gì (GPUI clipboard timeout / owner
+    //    không trả file_list) → fallback `xclip` có timeout ở nền.
+    #[cfg(target_os = "linux")]
+    {
+        if !wayland_session() {
+            use std::process::Command;
+            let targets_out = run_command_with_timeout(
+                Command::new("xclip")
+                    .args(["-selection", "clipboard", "-o", "-t", "TARGETS"]),
+                std::time::Duration::from_millis(1500),
+            );
+            if let Some(out) = targets_out.filter(|o| o.status.success()) {
+                let targets = String::from_utf8_lossy(&out.stdout);
+                match pick_x11_media_target(&targets) {
+                    Some("text/uri-list") => {
+                        let uri_out = run_command_with_timeout(
+                            Command::new("xclip").args([
+                                "-selection",
+                                "clipboard",
+                                "-o",
+                                "-t",
+                                "text/uri-list",
+                            ]),
+                            std::time::Duration::from_millis(1500),
+                        );
+                        if let Some(uri_out) = uri_out.filter(|o| o.status.success()) {
+                            let paths =
+                                parse_uri_list(&String::from_utf8_lossy(&uri_out.stdout));
+                            if !paths.is_empty() {
+                                return Some(paths);
+                            }
+                        }
+                    }
+                    Some("image/png") => {
+                        let img_out = run_command_with_timeout(
+                            Command::new("xclip")
+                                .args(["-selection", "clipboard", "-o", "-t", "image/png"]),
+                            std::time::Duration::from_millis(1500),
+                        );
+                        if let Some(img_out) = img_out.filter(|o| o.status.success()) {
+                            // MED-09: chỉ nhận PNG đúng magic, hoặc dữ liệu giải
+                            // mã/chuẩn hoá lại thành PNG được — không lưu byte rác.
+                            if let Some(png) = clipboard_png_bytes_normalized(&img_out.stdout) {
+                                if let Some(path) = write_paste_file(&png) {
+                                    return Some(vec![path.to_string_lossy().into_owned()]);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -629,6 +938,7 @@ pub fn read_clipboard_html() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn parse_uri_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -707,14 +1017,13 @@ pub async fn pick_folder_native(title: &str, initial_dir: Option<&Path>) -> Opti
         .map(|h| h.path().to_string_lossy().into_owned())
 }
 
-/// Mở hộp thoại Lưu tệp (Save As) trỏ sẵn vào thư mục tải xuống mặc định với tên gợi ý
-/// (đã tự gắn `(1)`, `(2)`… nếu trùng tên).
+/// Mở hộp thoại Lưu tệp (Save As), ưu tiên thư mục hợp lệ do caller chọn
+/// và tên gợi ý đã tránh trùng. Không tự tạo lại thư mục đã biến mất.
 pub async fn save_file_dialog_native(
     title: &str,
-    initial_dir: &Path,
+    initial_dir: Option<&Path>,
     suggested_name: &str,
 ) -> Option<std::path::PathBuf> {
-    let _ = std::fs::create_dir_all(initial_dir);
     let mut dlg = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_file_name(suggested_name);
@@ -726,8 +1035,11 @@ pub async fn save_file_dialog_native(
     {
         dlg = dlg.add_filter(extension, &[extension]);
     }
-    if initial_dir.is_dir() {
-        dlg = dlg.set_directory(initial_dir);
+    // MED-01: không kiểm tra `d.is_dir()` đồng bộ trên Tokio async worker.
+    // Caller đã lọc thư mục tồn tại trong `spawn_blocking`
+    // (`recent_download_dir::initial_dir` đã tự lọc `is_dir()` ở nền).
+    if let Some(dir) = initial_dir {
+        dlg = dlg.set_directory(dir);
     }
     dlg.save_file().await.map(|h| h.path().to_path_buf())
 }
@@ -904,7 +1216,13 @@ pub fn is_openable_local(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_clipboard_image_bytes;
+    use super::{
+        clipboard_png_bytes_normalized, normalize_clipboard_plain_text, pick_wayland_text_mime,
+        pick_x11_media_target, prepare_clipboard_image_bytes,
+        wayland_types_signal_non_text_clipboard,
+    };
+    #[cfg(target_os = "linux")]
+    use super::run_command_with_timeout;
     use gpui::ImageFormat;
 
     #[test]
@@ -943,5 +1261,116 @@ mod tests {
             .expect("valid jpeg");
         assert_eq!(ext, "png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn normalize_clipboard_plain_text_preserves_verbatim_content() {
+        assert_eq!(normalize_clipboard_plain_text("").as_deref(), None);
+        assert_eq!(normalize_clipboard_plain_text("   ").as_deref(), Some("   "));
+        assert_eq!(
+            normalize_clipboard_plain_text("a\tb\r\nc\rd").as_deref(),
+            Some("a\tb\nc\nd")
+        );
+        assert_eq!(
+            normalize_clipboard_plain_text("1\t2\r\n").as_deref(),
+            Some("1\t2\n")
+        );
+        assert_eq!(normalize_clipboard_plain_text("\r\n").as_deref(), Some("\n"));
+    }
+
+    #[test]
+    fn pick_wayland_text_mime_prefers_utf8() {
+        assert_eq!(
+            pick_wayland_text_mime("image/png\ntext/plain;charset=utf-8\nUTF8_STRING"),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(
+            pick_wayland_text_mime("UTF8_STRING\ntext/plain"),
+            Some("UTF8_STRING")
+        );
+        assert_eq!(pick_wayland_text_mime("image/png\n"), None);
+        assert_eq!(
+            pick_wayland_text_mime("text/plain;charset=iso-8859-1\ntext/plain;charset=UTF-8"),
+            Some("text/plain;charset=UTF-8")
+        );
+    }
+
+    #[test]
+    fn wayland_non_text_types_block_arboard_fallback() {
+        // MED-09: Wayland đang giữ ảnh → không rơi về XWayland lấy text cũ.
+        assert!(wayland_types_signal_non_text_clipboard(
+            "image/png\ntext/uri-list\n"
+        ));
+        assert!(wayland_types_signal_non_text_clipboard("image/png"));
+        // Có MIME text → không chặn (đọc text bình thường).
+        assert!(!wayland_types_signal_non_text_clipboard(
+            "image/png\ntext/plain;charset=utf-8\n"
+        ));
+        assert!(!wayland_types_signal_non_text_clipboard(
+            "UTF8_STRING\nimage/png\n"
+        ));
+        // Danh sách rỗng → wl-paste coi như thất bại, được fallback arboard.
+        assert!(!wayland_types_signal_non_text_clipboard(""));
+        assert!(!wayland_types_signal_non_text_clipboard("  \n\t\n"));
+    }
+
+    #[test]
+    fn clipboard_png_normalized_rejects_garbage_and_keeps_png() {
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let kept = clipboard_png_bytes_normalized(png).expect("png hợp lệ");
+        assert_eq!(kept.as_ref(), png.as_slice());
+        assert!(clipboard_png_bytes_normalized(b"").is_none());
+        assert!(clipboard_png_bytes_normalized(b"garbage-not-image").is_none());
+        // JPEG thật được chuẩn hoá thành PNG.
+        let rgb = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let normalized =
+            clipboard_png_bytes_normalized(jpeg.get_ref()).expect("jpeg chuẩn hoá được");
+        assert!(normalized.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn run_command_with_timeout_success_and_timeout() {
+        use std::time::{Duration, Instant};
+        // Lệnh thành công nhanh: nhận stdout + status success.
+        let out = run_command_with_timeout(
+            std::process::Command::new("sh")
+                .args(["-c", "printf hello-clipboard"]),
+            Duration::from_secs(5),
+        )
+        .expect("lệnh printf phải chạy xong");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello-clipboard");
+
+        // Lệnh treo quá timeout: bị kill + wait (None) và trả về sớm, không treo worker.
+        let started = Instant::now();
+        let out = run_command_with_timeout(
+            std::process::Command::new("sh").args(["-c", "sleep 30"]),
+            Duration::from_millis(200),
+        );
+        assert!(out.is_none(), "quá timeout phải trả None");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout phải cắt sớm, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pick_x11_media_target_prefers_uri_list_then_png() {
+        assert_eq!(
+            pick_x11_media_target("TARGETS\nimage/png\ntext/uri-list\n"),
+            Some("text/uri-list")
+        );
+        assert_eq!(
+            pick_x11_media_target("TARGETS\nimage/png\nUTF8_STRING\n"),
+            Some("image/png")
+        );
+        assert_eq!(pick_x11_media_target("TARGETS\nUTF8_STRING\n"), None);
+        assert_eq!(pick_x11_media_target(""), None);
     }
 }

@@ -2287,6 +2287,8 @@ pub async fn reload_chat_async(store: Entity<AppStore>, tid: String, cx: &mut As
 }
 
 pub(crate) fn clear_unread_in_store(store: &mut AppStore, tid: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    crate::system::notification::dismiss_read_threads([tid]);
     let mut changed = false;
     for t in store.threads.iter_mut() {
         if t.id == tid {
@@ -2396,7 +2398,7 @@ pub fn sync_thread_preview(store: Entity<AppStore>, tid: &str, text: &str, ts: i
 
 /// Nạp panel Thông tin hội thoại (ảnh/file/link từ SQLite tức thì, tách riêng HTTP ghim/nhắc hẹn/nhóm).
 pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
-    let (sess_gen, tid, is_group) = {
+    let (sess_gen, tid, is_group, media_empty) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -2410,7 +2412,14 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
             .find(|t| t.id == tid)
             .map(|t| t.group)
             .unwrap_or(false);
-        (s.session_gen, tid, is_group)
+        // MED-10: Stage-1 chỉ chạy khi cả ảnh/tệp/link đều rỗng — hội thoại
+        // chỉ có tệp/link không bị cắt tạm về 6 tệp + 0 link.
+        (
+            s.session_gen,
+            tid,
+            is_group,
+            s.media.photos.is_empty() && s.media.files.is_empty() && s.media.links.is_empty(),
+        )
     };
     // 1) Kho Ảnh/Video/Tệp/Liên kết đọc thẳng SQLite ở nền — hiện ngay trong ~5-15ms,
     //    không phải chờ các request HTTP `pinned`/`reminders`/`group_info`.
@@ -2418,6 +2427,30 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
         let store_m = store.clone();
         let tid_m = tid.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
+            // Giai đoạn 1 (chỉ lần đầu chưa có cache): preview 24 ảnh + 6 tệp tức thì
+            // để InfoPanel hiện lưới ảnh/file ngay, không chờ quét đủ tổng số.
+            if media_empty {
+                let tid_bg = tid_m.clone();
+                if let Ok(preview) = spawn_bg(async move { api::media_preview(&tid_bg).await }).await
+                {
+                    if !preview.photos.is_empty() || !preview.files.is_empty() {
+                        store_m.update(cx, |s, cx| {
+                            if !s.logged_in || s.session_gen != sess_gen {
+                                return;
+                            }
+                            if s.active.as_deref() == Some(tid_m.as_str())
+                                && s.media.photos.is_empty()
+                                && s.media.files.is_empty()
+                                && s.media.links.is_empty()
+                            {
+                                s.media = preview;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            }
+            // Giai đoạn 2: bản đầy đủ (đủ tổng số ảnh/file/link, lưu thread_media_cache).
             let tid_bg = tid_m.clone();
             let Ok(media) = spawn_bg(async move { api::media(&tid_bg).await }).await else {
                 return;
@@ -2496,6 +2529,7 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
         let oldest = s.messages.first().map(|m| m.ts).unwrap_or(0);
         if oldest <= 0 {
             s.has_older = false;
+            s.older_page_seq = s.older_page_seq.wrapping_add(1);
             cx.notify();
             return None;
         }
@@ -2512,10 +2546,6 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
         let tid_bg = tid.clone();
         let older_res = spawn_bg(async move { api::history_before(&tid_bg, oldest).await }).await;
         let missing_senders = store.update(cx, |s, cx| {
-            if s.load_older_tid.as_deref() == Some(tid.as_str()) {
-                s.load_older_busy = false;
-                s.load_older_tid = None;
-            }
             if !s.logged_in
                 || s.session_gen != sess_gen
                 || s.chat_seq != chat_seq
@@ -2524,9 +2554,16 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
                 cx.notify();
                 return Vec::new();
             }
+            // Kết quả muộn của A trước khi A -> B -> A không được xoá
+            // cờ đang tải của yêu cầu mới trong A.
+            if s.load_older_tid.as_deref() == Some(tid.as_str()) {
+                s.load_older_busy = false;
+                s.load_older_tid = None;
+            }
             match older_res {
                 Ok(Ok(list)) if list.is_empty() => {
                     s.has_older = false;
+                    s.older_page_seq = s.older_page_seq.wrapping_add(1);
                     let msg = i18n::t(s.lang(), "Đã hết tin cũ hơn", "No older messages");
                     s.show_toast(msg, false, cx);
                 }
@@ -2551,6 +2588,7 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
                         }
                     }
                     s.messages = merged;
+                    s.older_page_seq = s.older_page_seq.wrapping_add(1);
                 }
                 Ok(Err(e)) => s.show_toast(e, true, cx),
                 Err(e) => s.show_toast(e.to_string(), true, cx),
@@ -5031,6 +5069,205 @@ pub fn copy_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     };
     copy_text(store.clone(), joined, cx);
     exit_select_mode(store, cx);
+}
+
+/// Thu thập `(url, name)` tải được từ các tin đã chọn (#251):
+/// chỉ mục được copy + sort/dedup, giữ mục `savable` có URL,
+/// khử trùng theo URL theo thứ tự xuất hiện đầu tiên.
+pub(crate) fn collect_selected_downloadable_media(
+    messages: &[api::Message],
+    selected_indices: &[usize],
+) -> Vec<(String, String)> {
+    let mut indices: Vec<usize> = selected_indices.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for idx in indices {
+        let Some(m) = messages.get(idx) else {
+            continue;
+        };
+        let Some(mm) = crate::ui::menu::media_menu_of(m) else {
+            continue;
+        };
+        if !mm.savable || mm.url.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(mm.url.clone()) {
+            continue;
+        }
+        out.push((mm.url, mm.name));
+    }
+    out
+}
+
+/// Tải tệp/ảnh từ các tin đang chọn (#251): 1 mục dùng Save As đơn lẻ
+/// (probe hết hạn + nhớ thư mục), nhiều mục dùng 1 hộp thoại chọn thư mục.
+pub fn download_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
+    let core_gen = api::current_session_gen();
+    let (logged_in, sess_gen, uid, tid, items, lang) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        let tid = s.active.clone().unwrap_or_default();
+        let items = collect_selected_downloadable_media(&s.messages, &s.selected_msgs);
+        (
+            s.logged_in,
+            s.session_gen,
+            s.my_uid.clone(),
+            tid,
+            items,
+            s.lang(),
+        )
+    };
+    if !logged_in {
+        return;
+    }
+    if items.is_empty() {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Không có tệp hoặc ảnh có thể tải trong các tin đã chọn",
+                "No downloadable files or media in selected messages",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    }
+    if items.len() == 1 {
+        let (url, name) = items[0].clone();
+        store.update(cx, |s, cx| {
+            s.select_mode = false;
+            s.selected_msgs.clear();
+            clear_select_drag_state(s);
+            cx.notify();
+        });
+        download_file_save_as(store, url, name, cx);
+        return;
+    }
+    let total = items.len();
+    let dlg_title = i18n::t(lang, "Chọn thư mục lưu tệp", "Choose folder to save files").to_string();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let picker_uid = uid.clone();
+        let picked = spawn_bg(async move {
+            let initial_dir = tokio::task::spawn_blocking(move || {
+                system::recent_download_dir::initial_dir(
+                    &picker_uid,
+                    None,
+                    system::window_state::effective_download_dir(),
+                )
+            })
+            .await
+            .ok()?;
+            if api::current_session_gen() != core_gen {
+                return None;
+            }
+            crate::app::pick_folder_native(&dlg_title, initial_dir.as_deref()).await
+        })
+        .await
+        .ok()
+        .flatten();
+        // Huỷ chọn thư mục: giữ nguyên select_mode để người dùng thử lại.
+        let Some(dir_str) = picked else {
+            return;
+        };
+        let still_current = store.read_with(cx, |s, _| {
+            s.logged_in && s.session_gen == sess_gen && s.my_uid == uid
+        });
+        if !still_current {
+            return;
+        }
+        let dir = std::path::PathBuf::from(dir_str);
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+                return;
+            }
+            s.select_mode = false;
+            s.selected_msgs.clear();
+            clear_select_drag_state(s);
+            let msg = if lang.is_en() {
+                format!("Downloading {total} files…")
+            } else {
+                format!("Đang tải {total} tệp…")
+            };
+            s.show_toast(msg, false, cx);
+            cx.notify();
+        });
+        let tid_bg = tid.clone();
+        let dir_bg = dir.clone();
+        let uid_bg = uid.clone();
+        let saved = spawn_bg(async move {
+            let mut saved: Vec<(String, String)> = Vec::new();
+            if !dir_bg.is_absolute()
+                || !tokio::fs::metadata(&dir_bg).await.is_ok_and(|m| m.is_dir())
+            {
+                return saved;
+            }
+            for (url, name) in items {
+                if api::current_session_gen() != core_gen {
+                    break;
+                }
+                // MED-01: `next_download_file_name` vòng lặp `Path::exists()` đồng bộ
+                // — chạy trên blocking pool, không chặn Tokio async worker.
+                let dir_unique_bg = dir_bg.clone();
+                let name_unique = name.clone();
+                let unique = tokio::task::spawn_blocking(move || {
+                    api::next_download_file_name(&dir_unique_bg, &name_unique)
+                })
+                .await
+                .unwrap_or_else(|_| name.clone());
+                let dest = dir_bg.join(&unique);
+                match api::export_media_to_path(&tid_bg, &url, &dest).await {
+                    Ok(path) => saved.push((url, path)),
+                    Err(e) => {
+                        eprintln!("[media] tải tệp đã chọn thất bại ({name}): {e}")
+                    }
+                }
+            }
+            if !saved.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if api::current_session_gen() == core_gen {
+                        system::recent_download_dir::remember_dir(&uid_bg, &dir_bg);
+                    }
+                })
+                .await;
+            }
+            saved
+        })
+        .await
+        .unwrap_or_default();
+        let ok = saved.len();
+        let dir_string = dir.to_string_lossy().into_owned();
+        let still_current = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+                return false;
+            }
+            for (u, p) in &saved {
+                s.saved_files.insert(u.clone(), p.clone());
+                remember_saved_file(s.my_uid.clone(), u.clone(), p.clone());
+            }
+            let msg = if ok == 0 {
+                i18n::t(
+                    s.lang(),
+                    "Không tải được tệp nào vào thư mục đã chọn",
+                    "Failed to download any files to the chosen folder",
+                )
+                .to_string()
+            } else if s.lang().is_en() {
+                format!("Downloaded {ok}/{total} files to {dir_string}")
+            } else {
+                format!("Đã tải {ok}/{total} tệp vào {dir_string}")
+            };
+            s.show_toast(msg, ok < total, cx);
+            cx.notify();
+            true
+        });
+        if still_current && ok > 0 {
+            crate::app::reveal_in_folder(&dir_string);
+        }
+    })
+    .detach();
 }
 
 /// Một dòng khi copy nhiều tin nhắn (giống Zalo): `[dd/mm/yyyy HH:MM] Người gửi: nội dung`.
@@ -8015,7 +8252,7 @@ fn remember_saved_file(uid: String, url: String, path: String) {
     if url.trim().is_empty() || path.trim().is_empty() {
         return;
     }
-    drop(spawn_bg(async move {
+    drop(crate::app::tokio_rt().spawn_blocking(move || {
         api::remember_saved_file(&uid, &url, &path);
     }));
 }
@@ -8026,7 +8263,8 @@ fn remember_saved_file(uid: String, url: String, path: String) {
 pub async fn hydrate_saved_files_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
     let (sess_gen, uid) = store.read_with(cx, |s, _| (s.session_gen, s.my_uid.clone()));
     let load_uid = uid.clone();
-    let loaded = spawn_bg(async move { api::load_saved_file_records(&load_uid) })
+    let loaded = crate::app::tokio_rt()
+        .spawn_blocking(move || api::load_saved_file_records(&load_uid))
         .await
         .unwrap_or_default();
     if loaded.is_empty() {
@@ -8052,15 +8290,307 @@ pub async fn hydrate_saved_files_async(store: Entity<AppStore>, cx: &mut AsyncAp
     });
 }
 
+/// Nạp danh sách hội thoại đã bật tự tải (#263-1) sau đăng nhập, chốt
+/// `(session_gen, uid)` và chỉ áp vào store khi vẫn đúng phiên/tài khoản.
+pub async fn hydrate_auto_download_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
+    let (sess_gen, uid) = store.read_with(cx, |s, _| (s.session_gen, s.my_uid.clone()));
+    if uid.trim().is_empty() {
+        return;
+    }
+    let load_uid = uid.clone();
+    let loaded = spawn_bg(async move {
+        tokio::task::spawn_blocking(move || system::auto_download::load_threads(&load_uid))
+            .await
+            .ok()
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let _ = store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+            return;
+        }
+        s.auto_download_threads = loaded;
+        cx.notify();
+    });
+}
+
+/// Bật/tắt tự tải tệp cho một hội thoại (#263-1): cập nhật store tức thì,
+/// lưu nền theo uid đã chốt, toast ngắn song ngữ.
+pub fn toggle_thread_auto_download(store: Entity<AppStore>, tid: String, cx: &mut App) {
+    let core_gen = api::current_session_gen();
+    if tid.trim().is_empty() {
+        return;
+    }
+    let (sess_gen, uid) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        (s.session_gen, s.my_uid.clone())
+    };
+    let toggled = store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+            return None;
+        }
+        let on = if s.auto_download_threads.contains(&tid) {
+            s.auto_download_threads.remove(&tid);
+            false
+        } else {
+            s.auto_download_threads.insert(tid.clone());
+            true
+        };
+        cx.notify();
+        Some(on)
+    });
+    let Some(on) = toggled else {
+        return;
+    };
+    let snapshot = store.read(cx).auto_download_threads.clone();
+    // MED-05: seq tăng dần + ghi có thứ tự — bản cũ về sau không ghi đè bản mới.
+    let save_seq = system::auto_download::next_save_seq();
+    let uid_bg = uid.clone();
+    drop(spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if api::current_session_gen() == core_gen {
+                system::auto_download::save_threads_ordered(&uid_bg, &snapshot, save_seq);
+            }
+        })
+        .await;
+    }));
+    store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+            return;
+        }
+        let msg = if on {
+            i18n::t(s.lang(), "Tự động tải tệp: Bật", "Auto-download files: On")
+        } else {
+            i18n::t(s.lang(), "Tự động tải tệp: Tắt", "Auto-download files: Off")
+        };
+        s.show_toast(msg, false, cx);
+    });
+}
+
+/// Đặt chỗ tên tệp nguyên tử cho Auto-Download: tạo file rỗng bằng
+/// `OpenOptions::create_new(true)` dưới khoá `Mutex` cục bộ, thử lần lượt
+/// `name`, `name (1)`, `name (2)`… để 2 tệp trùng tên đến đồng thời nhận
+/// 2 đường dẫn khác nhau, không bao giờ ghi đè nhau (HIGH-07).
+fn reserve_auto_download_path(dir: &std::path::Path, desired_name: &str) -> std::path::PathBuf {
+    static RESERVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RESERVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = if desired_name.trim().is_empty() {
+        "download".to_string()
+    } else {
+        desired_name.to_string()
+    };
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 8 => {
+            (s.to_string(), Some(e.to_string()))
+        }
+        _ => (base.clone(), None),
+    };
+    for n in 0..=9999u32 {
+        let cand_name = if n == 0 {
+            base.clone()
+        } else {
+            match &ext {
+                Some(e) => format!("{stem} ({n}).{e}"),
+                None => format!("{stem} ({n})"),
+            }
+        };
+        let cand = dir.join(&cand_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(_) => return cand,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return cand,
+        }
+    }
+    dir.join(&base)
+}
+
+/// Xét tự tải một tệp tin đến (#263-1): chỉ tin mới realtime, hội thoại đã
+/// bật + không ẩn-khoá, `kind == "file"`, ≤ 20 MiB cứng (size 0 phải probe
+/// Range/HEAD và chỉ tiếp tục khi biết chắc ≤ 20 MiB). Không toast khi xong.
+pub fn maybe_auto_download_incoming_file(
+    store: Entity<AppStore>,
+    tid: String,
+    msg: &api::Message,
+    is_replay: bool,
+    already_seen: bool,
+    cx: &mut App,
+) {
+    let core_gen = api::current_session_gen();
+    if tid.trim().is_empty() {
+        return;
+    }
+    let (sess_gen, uid, thread_name, url, name_hint, att_size) = {
+        let s = store.read(cx);
+        if !s.logged_in || !s.auto_download_threads.contains(&tid) {
+            return;
+        }
+        let Some(th) = s.threads.iter().find(|t| t.id == tid) else {
+            return;
+        };
+        let hidden_locked = th.hidden && !s.unlocked_hidden.contains(&tid);
+        let thread_name = if !th.group && !th.alias.trim().is_empty() {
+            th.alias.clone()
+        } else {
+            th.name.clone()
+        };
+        let Some(att) = msg.attachment.as_ref() else {
+            return;
+        };
+        if att.kind != "file" {
+            return;
+        }
+        let url = if !att.href.trim().is_empty() {
+            att.href.trim().to_string()
+        } else {
+            att.url.trim().to_string()
+        };
+        let att_size = att.size.max(0) as u64;
+        if !system::auto_download::is_eligible_for_auto_download(
+            is_replay,
+            already_seen,
+            hidden_locked,
+            &att.kind,
+            &url,
+            att_size,
+            msg.mine,
+            s.app_lock.locked(),
+        ) {
+            return;
+        }
+        if s.saved_files.contains_key(&url) || s.downloading_files.contains(&url) {
+            return;
+        }
+        let name_hint = file_name_hint("file", &att.title, &url);
+        (
+            s.session_gen,
+            s.my_uid.clone(),
+            thread_name,
+            url,
+            name_hint,
+            att_size,
+        )
+    };
+    let started = store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+            return false;
+        }
+        if s.saved_files.contains_key(&url) || s.downloading_files.contains(&url) {
+            return false;
+        }
+        s.downloading_files.insert(url.clone());
+        cx.notify();
+        true
+    });
+    if !started {
+        return;
+    }
+    static AUTO_DL_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let sem = AUTO_DL_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone();
+    let url_bg = url.clone();
+    let name_bg = name_hint.clone();
+    let tid_bg = tid.clone();
+    let thread_name_bg = thread_name.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res: Result<String, String> = spawn_bg(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            if api::current_session_gen() != core_gen {
+                return Err("session changed".to_string());
+            }
+            if att_size == 0 {
+                match api::probe_media_content_length(&url_bg, &name_bg).await {
+                    Ok(Some(len))
+                        if len > 0 && len <= system::auto_download::AUTO_DOWNLOAD_MAX_BYTES => {}
+                    Ok(other) => {
+                        return Err(format!(
+                            "bỏ qua tự tải (kích thước không xác định/lớn): {other:?}"
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+                if api::current_session_gen() != core_gen {
+                    return Err("session changed".to_string());
+                }
+            } else if att_size > system::auto_download::AUTO_DOWNLOAD_MAX_BYTES {
+                return Err("bỏ qua tự tải (quá 20 MiB)".to_string());
+            }
+            // MED-01: `effective_download_dir()` + dựng đường dẫn thư mục + đặt chỗ
+            // tên tệp đều là FS đồng bộ — gói gọn vào 1 `spawn_blocking`, không
+            // chạy trên Tokio async worker. Đặt chỗ nguyên tử bằng `create_new`:
+            // 2 tệp trùng tên đến đồng thời nhận 2 đường dẫn khác nhau.
+            let thread_name_reserve = thread_name_bg.clone();
+            let tid_reserve = tid_bg.clone();
+            let dest = tokio::task::spawn_blocking(
+                move || -> Result<std::path::PathBuf, String> {
+                    let dir = system::auto_download::auto_download_dir_for_thread(
+                        &system::window_state::effective_download_dir(),
+                        &thread_name_reserve,
+                        &tid_reserve,
+                    );
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    Ok(reserve_auto_download_path(&dir, &name_bg))
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())??;
+            let exported = api::export_media_to_path_capped(
+                &tid_bg,
+                &url_bg,
+                &dest,
+                Some(system::auto_download::AUTO_DOWNLOAD_MAX_BYTES),
+            )
+            .await;
+            if exported.is_err() {
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
+            exported
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = &res {
+            // Chỉ log lỗi tải thật; bỏ qua cố ý (quá 20 MiB/không rõ cỡ/đổi phiên) không ồn log.
+            let is_skip = e.contains("bỏ qua tự tải") || e == "session changed";
+            if !is_skip {
+                eprintln!("[auto-download] bỏ qua/mất ({name_hint}): {e}");
+            }
+        }
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+                return;
+            }
+            let removed = s.downloading_files.remove(&url);
+            if let Ok(saved_path) = &res {
+                s.saved_files.insert(url.clone(), saved_path.clone());
+                remember_saved_file(s.my_uid.clone(), url.clone(), saved_path.clone());
+            }
+            if removed || res.is_ok() {
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
 /// Lưu tệp ra thư mục người dùng chọn qua hộp thoại Save As gốc của OS:
-/// - Mặc định trỏ sẵn vào thư mục Download đã chọn (hoặc tự nhận diện `Downloads` của OS).
+/// - Probe trước bằng Range/HEAD (#265): file hết hạn thì báo lỗi, không mở Save As.
+/// - Trỏ vào thư mục đã lưu thành công gần nhất của tài khoản, hoặc thư mục Download mặc định (#272).
 /// - Nếu đã trùng tên trong thư mục đích, tự động gợi ý `ten (1).ext`, `ten (2).ext`…
 /// - Nếu tệp đã có trong kho tài khoản (`accounts/<uid>/files/...`) thì copy tức thì không tải mạng lại;
 ///   chưa có thì stream trực tiếp không giới hạn dung lượng.
 pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
-    let (logged_in, sess_gen, lang) = {
+    let core_gen = api::current_session_gen();
+    let (logged_in, sess_gen, uid, lang) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen, s.lang())
+        (s.logged_in, s.session_gen, s.my_uid.clone(), s.lang())
     };
     if !logged_in {
         return;
@@ -8085,10 +8615,52 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
     let dlg_title = i18n::t(lang, "Lưu tệp về máy", "Save file as").to_string();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let default_dir = crate::system::window_state::effective_download_dir();
-        let suggested = api::next_download_file_name(&default_dir, &name_clean);
+        // #265 hardened: probe hết hạn trước, không mở Save As với file chết.
+        let probe_url = url.clone();
+        let probe_name = name_clean.clone();
+        let probe = spawn_bg(async move {
+            api::check_media_available(&probe_url, &probe_name).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = probe {
+            store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen && s.my_uid == uid {
+                    s.show_toast(e, true, cx);
+                }
+            });
+            return;
+        }
+        {
+            let still_current = store.read_with(cx, |s, _| {
+                s.logged_in && s.session_gen == sess_gen && s.my_uid == uid
+            });
+            if !still_current {
+                return;
+            }
+        }
+        let picker_uid = uid.clone();
+        let picker_name = name_clean.clone();
         let picked = spawn_bg(async move {
-            crate::app::save_file_dialog_native(&dlg_title, &default_dir, &suggested).await
+            let (initial_dir, suggested) = tokio::task::spawn_blocking(move || {
+                // MED-01: `effective_download_dir()` đọc `user-dirs.dirs` (FS đồng bộ)
+                // — chỉ gọi trong blocking pool, tuyệt đối không trên GPUI UI thread.
+                let default_dir = crate::system::window_state::effective_download_dir();
+                let initial_dir =
+                    system::recent_download_dir::initial_dir(&picker_uid, None, default_dir);
+                let suggested = system::recent_download_dir::suggested_name(
+                    initial_dir.as_deref(),
+                    &picker_name,
+                );
+                (initial_dir, suggested)
+            })
+            .await
+            .ok()?;
+            if api::current_session_gen() != core_gen {
+                return None;
+            }
+            crate::app::save_file_dialog_native(&dlg_title, initial_dir.as_deref(), &suggested)
+                .await
         })
         .await
         .ok()
@@ -8100,6 +8672,7 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
         let (started, active_tid) = store.update(cx, |s, cx| {
             if !s.logged_in
                 || s.session_gen != sess_gen
+                || s.my_uid != uid
                 || s.downloading_files.contains(&url)
             {
                 return (false, String::new());
@@ -8116,17 +8689,32 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
         let url_bg = url.clone();
         let dest_bg = dest_path.clone();
         let tid_bg = active_tid.clone();
+        let uid_bg = uid.clone();
         let res = spawn_bg(async move {
-            api::export_media_to_path(&tid_bg, &url_bg, &dest_bg).await
+            if api::current_session_gen() != core_gen {
+                return Err("Phiên đăng nhập đã thay đổi".to_string());
+            }
+            let result = api::export_media_to_path(&tid_bg, &url_bg, &dest_bg).await;
+            if result.is_ok() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if api::current_session_gen() == core_gen {
+                        if let Some(dir) = dest_bg.parent() {
+                            system::recent_download_dir::remember_dir(&uid_bg, dir);
+                        }
+                    }
+                })
+                .await;
+            }
+            result
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
 
         let reload_info = store.update(cx, |s, cx| {
-            s.downloading_files.remove(&url);
-            if !s.logged_in || s.session_gen != sess_gen {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
                 return false;
             }
+            s.downloading_files.remove(&url);
             match res {
                 Ok(saved_path) => {
                     // Cập nhật `saved_files` để bubble & Info sidebar chuyển ngay sang "Đã tải"
@@ -8638,7 +9226,8 @@ pub fn open_saved_media_folder(store: Entity<AppStore>, idx: usize, cx: &mut App
 /// Cập nhật `saved_files` của mọi mục sang đường dẫn mới để "Mở trong thư mục"
 /// và nút hover mở đúng thư mục vừa chọn (ghi đè đường dẫn lưu trước đó).
 pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, items, initial_dir, lang) = {
+    let core_gen = api::current_session_gen();
+    let (sess_gen, uid, tid, items, previous_album_dir, lang) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -8667,7 +9256,7 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         if items.is_empty() {
             return;
         }
-        let initial_dir = s
+        let previous_album_dir = s
             .messages
             .get(idx)
             .and_then(crate::ui::menu::media_menu_of)
@@ -8676,17 +9265,35 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 std::path::Path::new(&p)
                     .parent()
                     .map(|d| d.to_path_buf())
-            })
-            .filter(|d| d.is_dir())
-            .unwrap_or_else(crate::system::window_state::effective_download_dir);
-        (s.session_gen, tid, items, initial_dir, s.lang())
+            });
+        (
+            s.session_gen,
+            s.my_uid.clone(),
+            tid,
+            items,
+            previous_album_dir,
+            s.lang(),
+        )
     };
     let total = items.len();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let dlg_title =
             i18n::t(lang, "Chọn thư mục lưu ảnh", "Choose folder to save images").to_string();
+        let picker_uid = uid.clone();
         let picked = spawn_bg(async move {
-            crate::app::pick_folder_native(&dlg_title, Some(&initial_dir)).await
+            let initial_dir = tokio::task::spawn_blocking(move || {
+                system::recent_download_dir::initial_dir(
+                    &picker_uid,
+                    previous_album_dir,
+                    system::window_state::effective_download_dir(),
+                )
+            })
+            .await
+            .ok()?;
+            if api::current_session_gen() != core_gen {
+                return None;
+            }
+            crate::app::pick_folder_native(&dlg_title, initial_dir.as_deref()).await
         })
         .await
         .ok()
@@ -8695,15 +9302,35 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         };
         let dir = std::path::PathBuf::from(dir_str);
-        if !dir.is_dir() {
+        let still_current = store.read_with(cx, |s, _| {
+            s.logged_in && s.session_gen == sess_gen && s.my_uid == uid
+        });
+        if !still_current {
             return;
         }
         let tid_bg = tid.clone();
         let dir_bg = dir.clone();
+        let uid_bg = uid.clone();
         let saved = spawn_bg(async move {
             let mut saved: Vec<(String, String)> = Vec::new();
+            if !dir_bg.is_absolute()
+                || !tokio::fs::metadata(&dir_bg).await.is_ok_and(|m| m.is_dir())
+            {
+                return saved;
+            }
             for (url, name) in items {
-                let unique = api::next_download_file_name(&dir_bg, &name);
+                if api::current_session_gen() != core_gen {
+                    break;
+                }
+                // MED-01: `next_download_file_name` vòng lặp `Path::exists()` đồng bộ
+                // — chạy trên blocking pool, không chặn Tokio async worker.
+                let dir_unique_bg = dir_bg.clone();
+                let name_unique = name.clone();
+                let unique = tokio::task::spawn_blocking(move || {
+                    api::next_download_file_name(&dir_unique_bg, &name_unique)
+                })
+                .await
+                .unwrap_or_else(|_| name.clone());
                 let dest = dir_bg.join(&unique);
                 match api::export_media_to_path(&tid_bg, &url, &dest).await {
                     Ok(path) => saved.push((url, path)),
@@ -8712,15 +9339,23 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                     }
                 }
             }
+            if !saved.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if api::current_session_gen() == core_gen {
+                        system::recent_download_dir::remember_dir(&uid_bg, &dir_bg);
+                    }
+                })
+                .await;
+            }
             saved
         })
         .await
         .unwrap_or_default();
         let ok = saved.len();
         let dir_string = dir.to_string_lossy().into_owned();
-        store.update(cx, |s, cx| {
-            if !s.logged_in || s.session_gen != sess_gen {
-                return;
+        let still_current = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+                return false;
             }
             for (u, p) in &saved {
                 // Ghi đè đường dẫn lưu trước đó → mọi action "Mở thư mục" trỏ thư mục mới.
@@ -8741,8 +9376,9 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             };
             s.show_toast(msg, ok < total, cx);
             cx.notify();
+            true
         });
-        if ok > 0 {
+        if still_current && ok > 0 {
             crate::app::reveal_in_folder(&dir_string);
         }
     })
@@ -8765,13 +9401,17 @@ pub fn media_rot_store(store: Entity<AppStore>, key: &str, deg: u32, cx: &mut Ap
 /// Mở Lightbox media + lazy-hydrate toàn bộ kho ảnh/video lịch sử của hội thoại ở nền.
 pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &mut App) {
     let (sess_gen, active_tid, need_hydrate) = store.update(cx, |s, cx| {
+        let reopen_viewer = s.lightbox.is_some() && s.lightbox_in_window;
         let active_tid = s.active.clone().unwrap_or_default();
-        let cached_media = if !s.media.photos.is_empty() {
-            s.media.photos.clone()
-        } else if !active_tid.is_empty() {
+        let full_cached = if !active_tid.is_empty() {
             api::media_cached(&active_tid)
-                .map(|m| m.photos)
-                .unwrap_or_default()
+        } else {
+            None
+        };
+        let cached_media = if let Some(ref m) = full_cached {
+            m.photos.clone()
+        } else if !s.media.photos.is_empty() {
+            s.media.photos.clone()
         } else {
             Vec::new()
         };
@@ -8788,8 +9428,17 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
         // vẽ overlay trong 1-2 khung đầu (gây nháy) trước khi cửa sổ riêng hiện ra.
         s.lightbox_in_window = true;
         s.lightbox = Some(LightboxState { items, index });
+        // Chỉ thao tác mở media của người dùng mới yêu cầu focus; không dùng notify
+        // từ hydrate/cache để nâng cửa sổ đang nằm phía sau.
+        if reopen_viewer {
+            cx.emit(AppEvent::FocusLightboxWindow {
+                session_gen: s.session_gen,
+            });
+        }
         cx.notify();
-        let need_hydrate = s.logged_in && !active_tid.is_empty() && cached_media.is_empty();
+        // Kể cả khi `s.media` đang giữ bản Stage-1 preview (24 ảnh), nếu kho đầy đủ
+        // chưa có trong `thread_media_cache` thì vẫn hydrate đầy đủ ở nền.
+        let need_hydrate = s.logged_in && !active_tid.is_empty() && full_cached.is_none();
         (s.session_gen, active_tid, need_hydrate)
     });
 
@@ -8809,7 +9458,10 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
                 {
                     return;
                 }
-                if s.media.photos.is_empty() {
+                if s.media.photos.len() < full_media.photos.len()
+                    || (s.media.files.is_empty() && !full_media.files.is_empty())
+                    || (s.media.links.is_empty() && !full_media.links.is_empty())
+                {
                     s.media = full_media.clone();
                 }
                 if let Some(lb) = s.lightbox.clone() {
@@ -8932,6 +9584,79 @@ pub(crate) fn build_group_mentions_json(
         None
     } else {
         Some(serde_json::Value::Array(items))
+    }
+}
+
+#[cfg(test)]
+mod collect_selected_downloadable_tests {
+    use super::*;
+
+    fn att_msg(kind: &str, url: &str, href: &str, title: &str) -> api::Message {
+        api::Message {
+            attachment: Some(api::Attachment {
+                kind: kind.into(),
+                url: url.into(),
+                href: href.into(),
+                title: title.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collect_selected_downloadable_media_mixed_dedupes_and_sorts() {
+        let messages = vec![
+            // 0: text thuần — bỏ qua
+            api::Message {
+                text: "hello".into(),
+                ..Default::default()
+            },
+            // 1: file PDF
+            att_msg(
+                "file",
+                "https://f20.zdn.vn/files/a.pdf",
+                "",
+                "a.pdf",
+            ),
+            // 2: file DOCX
+            att_msg(
+                "file",
+                "https://f20.zdn.vn/files/b.docx",
+                "",
+                "b.docx",
+            ),
+            // 3: ảnh (href full)
+            att_msg(
+                "image",
+                "https://f20.zdn.vn/thumbs/c.jpg",
+                "https://f20.zdn.vn/full/c.jpg",
+                "c.jpg",
+            ),
+            // 4: không link
+            att_msg("file", "", "", "nolink.pdf"),
+            // 5: trùng URL với #1 (giữ tên đầu tiên)
+            att_msg(
+                "file",
+                "https://f20.zdn.vn/files/a.pdf",
+                "",
+                "a-copy.pdf",
+            ),
+        ];
+        // Chỉ mục lộn xộn + trùng + ngoài phạm vi.
+        let got = collect_selected_downloadable_media(
+            &messages,
+            &[5, 3, 0, 1, 4, 2, 1, 99],
+        );
+        assert_eq!(got.len(), 3, "nhận: {got:?}");
+        assert_eq!(got[0].0, "https://f20.zdn.vn/files/a.pdf");
+        assert_eq!(got[0].1, "a.pdf");
+        assert_eq!(got[1].0, "https://f20.zdn.vn/files/b.docx");
+        assert_eq!(got[1].1, "b.docx");
+        assert_eq!(got[2].0, "https://f20.zdn.vn/full/c.jpg");
+        // Không chọn gì / chỉ text → rỗng (nút Tải bị disable ở UI).
+        assert!(collect_selected_downloadable_media(&messages, &[]).is_empty());
+        assert!(collect_selected_downloadable_media(&messages, &[0, 4]).is_empty());
     }
 }
 
