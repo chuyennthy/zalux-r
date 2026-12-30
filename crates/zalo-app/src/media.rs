@@ -9,7 +9,7 @@
 //! - `send_voice()` → WAV PCM → Opus 16k mono (zalo-media); upload voice còn TODO
 //!   (cần xác định container + endpoint `message/voice/upload`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -63,6 +63,62 @@ fn is_native_image_bytes(b: &[u8]) -> bool {
     false
 }
 
+/// `Content-Type` dạng text/JSON/XML cho thấy CDN trả trang lỗi (ảnh hết hạn)
+/// thay vì byte ảnh — nhận diện để không đọc/decode body vô ích.
+fn is_expired_photo_content_type(ct: &str) -> bool {
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "text/html" | "text/plain" | "application/json" | "application/xml" | "text/xml"
+    )
+}
+
+/// Phân loại thuần phản hồi ảnh: `404|410` hoặc `200` kèm MIME lỗi → hết hạn;
+/// mọi status lỗi khác (429/5xx…) → lỗi HTTP tạm thời (KHÔNG phải `media_expired`).
+fn classify_photo_http_response(status: u16, content_type: &str) -> Result<(), &'static str> {
+    if matches!(status, 404 | 410) {
+        return Err("media_expired");
+    }
+    if !(200..300).contains(&status) {
+        return Err("http_error");
+    }
+    if is_expired_photo_content_type(content_type) {
+        return Err("media_expired");
+    }
+    Ok(())
+}
+
+/// Body (sau BOM + whitespace đầu) bắt đầu bằng HTML/XML/JSON là trang lỗi
+/// của CDN khi ảnh hết hạn, không phải byte ảnh lạ cần chạy ffmpeg.
+fn looks_like_non_image_error_body(raw: &[u8]) -> bool {
+    let mut start = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    while start < raw.len()
+        && matches!(raw[start], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+    {
+        start += 1;
+    }
+    let end = (start + 32).min(raw.len());
+    let head = String::from_utf8_lossy(&raw[start..end]).to_ascii_lowercase();
+    head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.starts_with("<?xml")
+        || head.starts_with("<error")
+        || head.starts_with("{\"")
+        // LOW-02: `{ "error": ... }` có khoảng trắng sau `{` vẫn là body lỗi.
+        || head
+            .strip_prefix('{')
+            .is_some_and(|r| r.trim_start().starts_with('"'))
+}
+
 /// Ghi `DynamicImage` ra PNG với chế độ nén nhanh (`CompressionType::Fast` + `FilterType::Sub`):
 /// nhanh gấp 8–15× so với `save_with_format(ImageFormat::Png)` mặc định.
 fn encode_fast_png_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
@@ -76,6 +132,162 @@ fn encode_fast_png_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     enc.write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Zero-copy: đọc trực tiếp buffer của từng variant có alpha, không nhân bản
+/// toàn bộ framebuffer qua `to_rgba8()`.
+fn image_has_transparency(img: &image::DynamicImage) -> bool {
+    use image::DynamicImage::*;
+    match img {
+        ImageRgba8(b) => b.pixels().any(|p| p.0[3] < 255),
+        ImageRgba16(b) => b.pixels().any(|p| p.0[3] < u16::MAX),
+        ImageRgba32F(b) => b.pixels().any(|p| p.0[3] < 1.0),
+        ImageLumaA8(b) => b.pixels().any(|p| p.0[1] < 255),
+        ImageLumaA16(b) => b.pixels().any(|p| p.0[1] < u16::MAX),
+        _ => false,
+    }
+}
+
+/// Xoá tập khoá đã thử nén PNG cũ khi đổi tài khoản/đăng xuất (HIGH-08).
+pub(crate) fn clear_legacy_png_compact_tried() {
+    if let Ok(mut guard) = legacy_png_compact_tried().lock() {
+        guard.clear();
+    }
+}
+
+/// Nén nền file Fast-PNG cũ (> 1 MiB) trên đĩa: tối đa 1 tác vụ
+/// tại một thời điểm để không tranh CPU với giải mã foreground.
+static LEGACY_PNG_COMPACT_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+/// Các khoá đã thử nén nền (cap 4096) — tránh thử lặp lại file có kênh alpha.
+static LEGACY_PNG_COMPACT_TRIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn legacy_png_compact_sem() -> Arc<tokio::sync::Semaphore> {
+    LEGACY_PNG_COMPACT_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
+
+fn legacy_png_compact_tried() -> &'static Mutex<HashSet<String>> {
+    LEGACY_PNG_COMPACT_TRIED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Tự nén nền an toàn một file Fast-PNG cũ trên đĩa (non-blocking, 0 độ trễ cho
+/// lần đọc hiện tại). Chỉ nén khi ảnh không có transparency và bản nén nhỏ hơn
+/// một nửa bản gốc; ghi atomic qua `.compact.tmp` rồi rename đè.
+fn maybe_compact_legacy_png_bg(
+    core: AppCore,
+    guard: crate::core::SessionGuard,
+    cache_path: PathBuf,
+    key: String,
+    bytes: &[u8],
+) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let Ok(permit) = legacy_png_compact_sem().try_acquire_owned() else {
+        return;
+    };
+    {
+        let tried = legacy_png_compact_tried();
+        let mut guard_set = tried.lock().unwrap_or_else(|e| e.into_inner());
+        if guard_set.contains(&key) || guard_set.len() >= 4096 {
+            return;
+        }
+        guard_set.insert(key);
+    }
+    let bytes = bytes.to_vec();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let orig_len = bytes.len();
+        let _ = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            // HIGH-08: phiên/tài khoản đã đổi (logout wipe) -> không ghi ngược đĩa.
+            if !core.check_session_guard(&guard) {
+                return Ok(());
+            }
+            let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+            if image_has_transparency(&img) {
+                return Ok(());
+            }
+            let compact = encode_opaque_cached_jpeg(&img)?;
+            if compact.len() < orig_len / 2 {
+                if let Some(parent) = cache_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                static COMPACT_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let stem = cache_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let tmp = cache_path.with_file_name(format!(
+                    "{stem}.compact.{}.{}.tmp",
+                    std::process::id(),
+                    COMPACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                if let Err(e) = std::fs::write(&tmp, &compact) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+                if std::fs::rename(&tmp, &cache_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            Ok(())
+        })
+        .await;
+    });
+}
+
+/// Thu nhỏ RGB8 bằng `fast_image_resize` SIMD (`U8x3`, Bilinear) trên blocking pool.
+fn resize_rgb8_simd(
+    src_w: u32,
+    src_h: u32,
+    rgb: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, String> {
+    use fast_image_resize::images::{Image, ImageRef};
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err("kích thước ảnh không hợp lệ".into());
+    }
+    let need = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| "kích thước ảnh quá lớn".to_string())?;
+    if rgb.len() < need {
+        return Err("buffer RGB không đủ kích thước".into());
+    }
+    let src = ImageRef::new(src_w, src_h, rgb, PixelType::U8x3).map_err(|e| e.to_string())?;
+    let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
+    let options =
+        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    Resizer::new()
+        .resize(&src, &mut dst, &options)
+        .map_err(|e| e.to_string())?;
+    Ok(dst.into_vec())
+}
+
+/// Nén JPEG q=92 cho ảnh đã xác định không có transparency (caller kiểm tra
+/// `image_has_transparency` đúng 1 lần).
+fn encode_opaque_cached_jpeg(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let mut out = Vec::with_capacity((w as usize * h as usize).min(2 * 1024 * 1024));
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92);
+    enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn encode_cached_photo_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    if image_has_transparency(img) {
+        return encode_fast_png_bytes(img);
+    }
+    encode_opaque_cached_jpeg(img)
 }
 
 /// Giới hạn kích thước tệp ảnh tải về bộ nhớ đệm.
@@ -187,6 +399,53 @@ pub struct UploadPlan {
     pub height: Option<i32>,
 }
 
+/// Truy vấn tin nhắn theo từng `msg_type` bằng dấu `=` để SQLite dùng
+/// `idx_messages_thread_type_ts(thread_id, msg_type, ts DESC)` (seek trực tiếp,
+/// <1ms) thay vì `IN (...)` khiến planner quét ngược toàn bộ lịch sử qua
+/// `idx_messages_thread_ts_id` khi hội thoại ít tin thuộc các loại này.
+fn query_thread_msgs_by_types(
+    conn: &rusqlite::Connection,
+    tid: &str,
+    msg_types: &[&str],
+    limit: i64,
+) -> Result<Vec<(String, String, String, i64, String, String)>, String> {
+    // Giữ `ORDER BY ts DESC` để SQLite ăn thẳng `idx_messages_thread_type_ts`
+    // (0 TEMP B-TREE), đồng thời lấy kèm `id` để sắp xếp ổn định `(ts DESC, id DESC)`
+    // trong Rust — bảo toàn đúng thứ tự ảnh trong album cùng millisecond `ts`.
+    const SQL: &str = "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts, \
+               COALESCE(msg_id,''), COALESCE(cli_msg_id,''), id \
+        FROM messages \
+        WHERE thread_id=?1 \
+          AND msg_type=?2 \
+          AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0 \
+        ORDER BY ts DESC \
+        LIMIT ?3";
+    let mut out: Vec<(String, String, String, i64, String, String, i64)> = Vec::new();
+    for mt in msg_types {
+        let mut stmt = conn.prepare_cached(SQL).map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(rusqlite::params![tid, mt, limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        out.extend(iter.flatten());
+    }
+    out.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.6.cmp(&a.6)));
+    out.truncate(limit.max(0) as usize);
+    Ok(out
+        .into_iter()
+        .map(|(mt, txt, c, ts, mid, cid, _id)| (mt, txt, c, ts, mid, cid))
+        .collect())
+}
+
 impl AppCore {
     /// Thư mục cache ảnh hiển thị riêng cho tài khoản hiện tại (`accounts/<uid>/thumbs`).
     pub fn account_thumbs_dir(&self) -> PathBuf {
@@ -204,57 +463,81 @@ impl AppCore {
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
         let tid = thread_id.to_string();
-        tokio::task::spawn_blocking(move || -> Result<Value, String> {
-            let rows = db.with_read(
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            // Bản đầy đủ (kho lưu trữ) chạy trên `bg_read_conn` để truy vấn nặng
+            // không bao giờ khoá `read_conn` của UI (`load_chat`, preview…).
+            let rows = db.with_bg_read(
                 |conn| -> Result<Vec<(String, String, String, i64, String, String)>, String> {
                     let mut out: Vec<(String, String, String, i64, String, String)> = Vec::new();
-                    let queries = [
-                        // 1) Ảnh & Video riêng biệt — tin nhắn chữ không bao giờ đẩy video/ảnh cũ khỏi kho lưu trữ.
-                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
-                                COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
-                         FROM messages
-                         WHERE thread_id=?1
-                           AND msg_type IN ('chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg')
-                           AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
-                         ORDER BY ts DESC, id DESC LIMIT 3000",
-                        // 2) Tệp tin riêng biệt.
-                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
-                                COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
-                         FROM messages
-                         WHERE thread_id=?1
-                           AND msg_type IN ('share.file','chat.file')
-                           AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
-                         ORDER BY ts DESC, id DESC LIMIT 1500",
-                        // 3) Liên kết / thẻ web (cả tin có URL lẫn thẻ recommended/webcontent/link).
-                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
-                                COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
-                         FROM messages
-                         WHERE thread_id=?1
-                           AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
-                           AND msg_type NOT IN ('chat.delete','chat.undo','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg','share.file','chat.file')
-                           AND (
-                               msg_type IN ('chat.recommended','chat.list.action','chat.webcontent','chat.webcontent.v2','chat.link')
-                               OR text LIKE '%http://%'
-                               OR text LIKE '%https://%'
-                           )
-                         ORDER BY ts DESC, id DESC LIMIT 1000",
-                    ];
-                    for sql in queries {
-                        let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
-                        let iter = stmt
-                            .query_map(rusqlite::params![tid], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                    r.get::<_, String>(4)?,
-                                    r.get::<_, String>(5)?,
-                                ))
-                            })
-                            .map_err(|e| e.to_string())?;
-                        out.extend(iter.flatten());
-                    }
+                    // 1) Ảnh & Video — từng loại bằng `msg_type=?2` (index seek).
+                    out.extend(query_thread_msgs_by_types(
+                        conn,
+                        &tid,
+                        &[
+                            "chat.photo",
+                            "chat.doodle",
+                            "chat.video.msg",
+                            "chat.video",
+                            "chat.video.live.msg",
+                        ],
+                        3000,
+                    )?);
+                    // 2) Tệp tin riêng biệt.
+                    out.extend(query_thread_msgs_by_types(
+                        conn,
+                        &tid,
+                        &["share.file", "chat.file"],
+                        1500,
+                    )?);
+                    // 3a) Liên kết có loại tin riêng — dùng `idx_messages_thread_type_ts`.
+                    // MED-07: gom 3a + 3b vào `link_rows` riêng và sort ts DESC
+                    // chung trước khi nối vào `out`, nếu không link cũ typed
+                    // luôn đứng trước link mới trong văn bản thuần.
+                    let mut link_rows = query_thread_msgs_by_types(
+                        conn,
+                        &tid,
+                        &[
+                            "chat.recommended",
+                            "chat.list.action",
+                            "chat.webcontent",
+                            "chat.webcontent.v2",
+                            "chat.link",
+                        ],
+                        1000,
+                    )?;
+                    // 3b) Tin văn bản chứa link — chỉ quét trong cửa sổ 3.000 tin mới nhất
+                    // (`idx_messages_thread_ts_id`), không bao giờ giải mã full lịch sử cũ.
+                    const SQL_TEXT_LINKS: &str = "SELECT msg_type, text, content, ts, msg_id, cli_msg_id
+                         FROM (
+                             SELECT COALESCE(msg_type,'') AS msg_type, text, COALESCE(content,'') AS content, ts,
+                                    COALESCE(msg_id,'') AS msg_id, COALESCE(cli_msg_id,'') AS cli_msg_id,
+                                    COALESCE(trashed,0) AS trashed, COALESCE(hidden,0) AS hidden
+                             FROM messages
+                             WHERE thread_id=?1
+                             ORDER BY ts DESC, id DESC
+                             LIMIT 3000
+                         )
+                         WHERE trashed=0 AND hidden=0
+                           AND msg_type NOT IN ('chat.delete','chat.undo','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg','share.file','chat.file','chat.recommended','chat.list.action','chat.webcontent','chat.webcontent.v2','chat.link')
+                           AND (text LIKE '%http://%' OR text LIKE '%https://%')
+                         LIMIT 500";
+                    let mut stmt =
+                        conn.prepare_cached(SQL_TEXT_LINKS).map_err(|e| e.to_string())?;
+                    let iter = stmt
+                        .query_map(rusqlite::params![tid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5)?,
+                            ))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    link_rows.extend(iter.flatten());
+                    link_rows.sort_by(|a, b| b.3.cmp(&a.3));
+                    out.extend(link_rows);
                     Ok(out)
                 },
             )??;
@@ -276,7 +559,68 @@ impl AppCore {
             Ok(val)
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        res
+    }
+
+    /// Bản rút gọn tức thì cho lần mở InfoPanel đầu tiên: chỉ 2 truy vấn có giới hạn
+    /// chặt theo loại tin (dùng `idx_messages_thread_type_ts`), không quét link `LIKE`.
+    pub async fn thread_media_preview(
+        &self,
+        thread_id: &str,
+        photo_limit: u32,
+        file_limit: u32,
+    ) -> Result<Value, String> {
+        let db = self.db.clone();
+        let data_dir = self.data_dir.clone();
+        let tid = thread_id.to_string();
+        let photo_lim = i64::from(photo_limit.clamp(1, 60));
+        let file_lim = i64::from(file_limit.clamp(1, 20));
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            // Giữ trên `with_read`: mỗi loại chỉ là 1 index seek <1ms nhờ dấu `=`.
+            let rows = db.with_read(
+                |conn| -> Result<Vec<(String, String, String, i64, String, String)>, String> {
+                    let mut out: Vec<(String, String, String, i64, String, String)> =
+                        query_thread_msgs_by_types(
+                            conn,
+                            &tid,
+                            &[
+                                "chat.photo",
+                                "chat.doodle",
+                                "chat.video.msg",
+                                "chat.video",
+                                "chat.video.live.msg",
+                            ],
+                            photo_lim,
+                        )?;
+                    out.extend(query_thread_msgs_by_types(
+                        conn,
+                        &tid,
+                        &["share.file", "chat.file"],
+                        file_lim,
+                    )?);
+                    Ok(out)
+                },
+            )??;
+            let mut val = media_from_rows_with_meta(rows, Some(&data_dir));
+            if let Some(arr) = val.get_mut("files").and_then(|x| x.as_array_mut()) {
+                for item in arr.iter_mut() {
+                    let href = item.get("href").and_then(|x| x.as_str()).unwrap_or("");
+                    if href.is_empty() {
+                        continue;
+                    }
+                    let fk = media_file_key(href);
+                    if let Some(lf) = db.lookup_local_file(&fk) {
+                        item["synced"] = json!(true);
+                        item["local_path"] = json!(lf.local_path);
+                    }
+                }
+            }
+            Ok(val)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        res
     }
 
     /// File đã tải về máy cho một (title, href) — ưu tiên tra cứu kho riêng tài khoản (`local_files`),
@@ -405,6 +749,18 @@ impl AppCore {
         for cand in [&cache_path, &legacy_acct_path] {
             if let Ok(bytes) = tokio::fs::read(cand).await {
                 if !bytes.is_empty() {
+                    if cand == &cache_path
+                        && bytes.len() > 1 * 1024 * 1024
+                        && bytes.starts_with(b"\x89PNG")
+                    {
+                        maybe_compact_legacy_png_bg(
+                            self.clone(),
+                            self.session_guard(),
+                            cache_path.clone(),
+                            key.clone(),
+                            &bytes,
+                        );
+                    }
                     return Ok(bytes);
                 }
             }
@@ -414,6 +770,15 @@ impl AppCore {
                 let legacy_path = legacy_dir.join(format!("{k}-orig.bin"));
                 if let Ok(bytes) = tokio::fs::read(&legacy_path).await {
                     if !bytes.is_empty() {
+                        if bytes.len() > 1 * 1024 * 1024 && bytes.starts_with(b"\x89PNG") {
+                            maybe_compact_legacy_png_bg(
+                                self.clone(),
+                                self.session_guard(),
+                                cache_path.clone(),
+                                key.clone(),
+                                &bytes,
+                            );
+                        }
                         return Ok(bytes);
                     }
                 }
@@ -427,6 +792,18 @@ impl AppCore {
         for cand in [&cache_path, &legacy_acct_path] {
             if let Ok(bytes) = tokio::fs::read(cand).await {
                 if !bytes.is_empty() {
+                    if cand == &cache_path
+                        && bytes.len() > 1 * 1024 * 1024
+                        && bytes.starts_with(b"\x89PNG")
+                    {
+                        maybe_compact_legacy_png_bg(
+                            self.clone(),
+                            self.session_guard(),
+                            cache_path.clone(),
+                            key.clone(),
+                            &bytes,
+                        );
+                    }
                     return Ok(bytes);
                 }
             }
@@ -434,23 +811,43 @@ impl AppCore {
 
         let _ = tokio::fs::create_dir_all(&dir).await;
 
-        let client = self.http_client()?;
+        let client = self.media_http_client()?;
         let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("tải ảnh: HTTP {}", resp.status()));
+        if matches!(resp.status().as_u16(), 404 | 410) {
+            return Err("media_expired".into());
         }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        // HIGH-04: kiểm tra HTTP status TRƯỚC MIME — lỗi thoáng qua 502/503/429
+        // (thường kèm text/html) không được đầu độc thành `media_expired` vĩnh viễn.
+        classify_photo_http_response(resp.status().as_u16(), &content_type)
+            .map_err(|e| {
+                if e == "media_expired" {
+                    e.to_string()
+                } else {
+                    format!("tải ảnh: HTTP {}", resp.status())
+                }
+            })?;
         let raw = read_body_capped(resp, MAX_BYTES)
             .await
             .map_err(|e| format!("tải ảnh: {e}"))?;
         if raw.is_empty() {
             return Err("ảnh rỗng hoặc quá lớn".into());
         }
+        if !is_native_image_bytes(&raw) && looks_like_non_image_error_body(&raw) {
+            return Err("media_expired".into());
+        }
 
         // Nhánh siêu nhanh (99% ảnh JPEG/PNG/WebP/GIF): trả & cache nguyên byte gốc, 0 re-encode!
         let final_bytes: Vec<u8> = if is_native_image_bytes(&raw) {
             raw.to_vec()
         } else {
-            // Codec đặc biệt (.jxl / .avif / .heic): giải mã 1 lần sang Fast-PNG.
+            // Codec đặc biệt (.jxl / .avif / .heic): giải mã 1 lần sang JPEG q=92
+            // (Fast-PNG khi có alpha) để cache đĩa gọn nhẹ.
             let dir_bg = dir.clone();
             let key_bg = key.clone();
             let raw_vec = raw.to_vec();
@@ -460,7 +857,7 @@ impl AppCore {
                 let decoded = decode_any_image(&tmp);
                 let _ = std::fs::remove_file(&tmp);
                 let img = decoded?;
-                encode_fast_png_bytes(&img)
+                encode_cached_photo_bytes(&img)
             })
             .await
             .map_err(|e| e.to_string())??
@@ -475,6 +872,101 @@ impl AppCore {
         }
 
         Ok(final_bytes)
+    }
+
+    /// Ảnh nhỏ cho InfoPanel/filmstrip: cache đĩa `<key>-t256.jpg` (~6–12 KB)
+    /// cạnh lớn ≤256, nén JPEG q=82. Fast-path đọc file <0.3ms; ảnh vốn nhỏ
+    /// (≤64 KiB) hoặc có kênh alpha được trả nguyên trạng không sinh file mới.
+    pub async fn photo_thumb_small_raw(&self, url: &str) -> Result<Vec<u8>, String> {
+        let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("chỉ tải ảnh https".into());
+        }
+        if !photo_host_allowed(parsed.host_str().unwrap_or("")) {
+            return Err("host ảnh không hợp lệ".into());
+        }
+        if parsed.path().ends_with("/default") {
+            return Err("avatar mặc định trống".into());
+        }
+        let dir = self.account_thumbs_dir();
+        let key = cache_key(url, 0);
+        let thumb_path = dir.join(format!("{key}-t256.jpg"));
+        if let Ok(bytes) = tokio::fs::read(&thumb_path).await {
+            if is_valid_jpeg_bytes(&bytes) {
+                return Ok(bytes);
+            }
+            // MED-08: cache `-t256.jpg` rỗng/hỏng tự hồi phục — xoá file hỏng
+            // rồi rơi xuống tái tạo từ `photo_raw` thay vì kẹt vĩnh viễn.
+            let _ = tokio::fs::remove_file(&thumb_path).await;
+        }
+        let raw = self.photo_raw(url).await?;
+        if raw.len() <= 64 * 1024 {
+            return Ok(raw);
+        }
+        // MED-08: chụp guard trước blocking; chỉ tạo thư mục + ghi cache khi
+        // phiên còn nguyên (không tạo lại `accounts/<uid>/thumbs` sau wipe).
+        let guard = self.session_guard();
+        let core_bg = self.clone();
+        let dir_bg = dir.clone();
+        tokio::task::spawn_blocking(move || -> Vec<u8> {
+            let raw_len = raw.len();
+            let img = match image::load_from_memory(&raw) {
+                Ok(img) => img,
+                Err(_) => return raw,
+            };
+            if image_has_transparency(&img) {
+                return raw;
+            }
+            let (iw, ih) = (img.width(), img.height());
+            if iw == 0 || ih == 0 {
+                return raw;
+            }
+            let max_side = iw.max(ih);
+            let (dst_w, dst_h) = if max_side <= 256 {
+                (iw, ih)
+            } else {
+                let scale = 256.0f64 / f64::from(max_side);
+                (
+                    ((f64::from(iw) * scale).round() as u32).max(1),
+                    ((f64::from(ih) * scale).round() as u32).max(1),
+                )
+            };
+            let rgb = img.to_rgb8();
+            let resized: Vec<u8> = if max_side <= 256 {
+                rgb.into_raw()
+            } else {
+                match resize_rgb8_simd(iw, ih, rgb.as_raw(), dst_w, dst_h) {
+                    Ok(v) => v,
+                    Err(_) => return raw,
+                }
+            };
+            use image::ImageEncoder as _;
+            let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+            let enc =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+            if enc
+                .write_image(&resized, dst_w, dst_h, image::ExtendedColorType::Rgb8)
+                .is_err()
+            {
+                return raw;
+            }
+            if out.is_empty() || out.len() >= raw_len {
+                return raw;
+            }
+            // Ghi atomic: file tạm `{key}-t256-{nonce}.tmp` (nonce duy nhất
+            // pid+seq+nano) rồi rename đè — ghi đồng thời 2 luồng không va chạm.
+            if core_bg.check_session_guard(&guard) && std::fs::create_dir_all(&dir_bg).is_ok() {
+                let tmp = dir_bg.join(format!("{key}-t256-{}.tmp", nonce()));
+                if std::fs::write(&tmp, &out).is_ok() {
+                    if std::fs::rename(&tmp, &thumb_path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 
     /// Tải ảnh Zalo, scale bằng pure-Rust `image`, cache `<data_dir>/thumbs`.
@@ -512,7 +1004,7 @@ impl AppCore {
             }
         }
 
-        let client = self.http_client()?;
+        let client = self.media_http_client()?;
         let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("tải ảnh: HTTP {}", resp.status()));
@@ -801,6 +1293,20 @@ impl AppCore {
         url: &str,
         dest_path: &Path,
     ) -> Result<PathBuf, String> {
+        self.export_media_to_path_capped(thread_id, url, dest_path, None)
+            .await
+    }
+
+    /// Bản có trần cứng dung lượng (Auto-Download `#263-1`): cache hay stream
+    /// đều bị chặn ngay khi vượt `max_bytes` — trần áp cả trên byte-stream thật,
+    /// không tin metadata `size` do tin nhắn khai báo.
+    pub async fn export_media_to_path_capped(
+        &self,
+        thread_id: &str,
+        url: &str,
+        dest_path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<PathBuf, String> {
         if let Some((_, bytes)) = decode_data_image_uri(url) {
             if let Some(parent) = dest_path.parent() {
                 tokio::fs::create_dir_all(parent)
@@ -832,9 +1338,38 @@ impl AppCore {
         }
         let fk = media_file_key(url);
         let mut copied_size: Option<u64> = None;
-        if let Some(existing) = self.db.lookup_local_file(&fk) {
-            let src = PathBuf::from(&existing.local_path);
-            if src.is_file() {
+        // LOW-02: SQLite (`lookup_local_file`) + `metadata` đồng bộ chạy trên
+        // blocking pool giống `check_media_available`, không chặn async worker.
+        let db_bg = self.db.clone();
+        let fk_bg = fk.clone();
+        let existing_local = tokio::task::spawn_blocking(move || {
+            db_bg
+                .lookup_local_file(&fk_bg)
+                .map(|e| (e.local_path, e.size_bytes))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((local_path, recorded_size)) = existing_local {
+            let src = PathBuf::from(&local_path);
+            let src_probe = {
+                let src_bg = src.clone();
+                tokio::task::spawn_blocking(move || {
+                    match std::fs::metadata(&src_bg) {
+                        Ok(m) if m.is_file() => (true, (m.len() > 0).then_some(m.len())),
+                        _ => (false, None),
+                    }
+                })
+                .await
+                .unwrap_or((false, None))
+            };
+            if src_probe.0 {
+                let src_size = src_probe
+                    .1
+                    .or_else(|| (recorded_size > 0).then_some(recorded_size));
+                if max_bytes.is_some_and(|cap| src_size.is_some_and(|sz| sz > cap)) {
+                    return Err("bỏ qua tự tải (quá 20 MiB)".into());
+                }
                 if src != dest_path {
                     let tmp = dest_path.with_extension(format!("part.{}", nonce()));
                     tokio::fs::copy(&src, &tmp)
@@ -845,12 +1380,22 @@ impl AppCore {
                         return Err(e.to_string());
                     }
                 }
-                copied_size = std::fs::metadata(dest_path).ok().map(|m| m.len());
+                let dest_bg = dest_path.to_path_buf();
+                copied_size =
+                    tokio::task::spawn_blocking(move || {
+                        std::fs::metadata(&dest_bg).ok().map(|m| m.len())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
             }
         }
         let size_bytes = match copied_size {
             Some(sz) => sz,
-            None => self.stream_download_to_path(url, dest_path).await?,
+            None => {
+                self.stream_download_to_path_inner(url, dest_path, max_bytes)
+                    .await?
+            }
         };
 
         // Chỉ ghi vào `local_files` nếu đích nằm ngay trong kho nội bộ `accounts/<uid>/files/`;
@@ -927,10 +1472,230 @@ impl AppCore {
         Ok(out)
     }
 
+    fn build_media_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("chỉ lưu link https".into());
+        }
+        let host = parsed.host_str().unwrap_or("");
+        if !photo_host_allowed(host) {
+            return Err("host media không hợp lệ".into());
+        }
+        let cookie_hdr = self
+            .session_parts()
+            .ok()
+            .map(|p| p.cookies.trim().to_string())
+            .unwrap_or_default();
+        let client = zalo_core::proxy::client_builder()
+            .connect_timeout(Duration::from_secs(20))
+            .redirect(zalo_core::qr::safe_media_redirect_policy())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut req = client
+            .request(method, url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.0 Chrome/126.0.0.0 Safari/537.36",
+            );
+        // Cookie phiên Zalo chỉ đi tới host chính chủ Zalo/VNG (CRIT-01):
+        // host thứ ba (giphy/tenor/vietqr/osm/bmcdn) không bao giờ nhận Cookie/Referer Zalo.
+        if is_zalo_cookie_host(host) {
+            req = req.header("Referer", "https://chat.zalo.me/");
+            if !cookie_hdr.is_empty() {
+                req = req.header("Cookie", cookie_hdr);
+            }
+        }
+        Ok(req)
+    }
+
+    fn build_media_get_request(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        self.build_media_request(reqwest::Method::GET, url)
+    }
+
+    async fn open_media_get(&self, url: &str) -> Result<reqwest::Response, String> {
+        let resp = self
+            .build_media_get_request(url)?
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if matches!(resp.status().as_u16(), 404 | 410) {
+            return Err("Tệp không còn trên máy chủ Zalo (đã hết hạn hoặc bị xoá), không thể tải về".into());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("tải media: HTTP {}", resp.status()));
+        }
+        Ok(resp)
+    }
+
+    /// Kiểm tra media còn sống trên CDN mà không tải toàn bộ tệp:
+    /// `GET` với `Range: bytes=0-0` (timeout 8s); `416` → thử `HEAD`,
+    /// `405` trên HEAD → fallback `GET`. Trả kích thước tổng nếu suy ra được.
+    pub async fn check_media_available(
+        &self,
+        url: &str,
+        name_hint: &str,
+    ) -> Result<Option<u64>, String> {
+        if let Some((_, bytes)) = decode_data_image_uri(url) {
+            return Ok(Some(bytes.len() as u64));
+        }
+        let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("chỉ lưu link https".into());
+        }
+        if !photo_host_allowed(parsed.host_str().unwrap_or("")) {
+            return Err("host media không hợp lệ".into());
+        }
+        let fk = media_file_key(url);
+        // HIGH-05: SQLite + FS đồng bộ phải chạy trên blocking pool, không chặn async worker.
+        let db_bg = self.db.clone();
+        let fk_bg = fk.clone();
+        let cached_size = tokio::task::spawn_blocking(move || -> Option<u64> {
+            let existing = db_bg.lookup_local_file(&fk_bg)?;
+            if existing.kind == "folder" {
+                return (existing.size_bytes > 0).then_some(existing.size_bytes);
+            }
+            let md = std::fs::metadata(&existing.local_path).ok()?;
+            (md.len() > 0).then_some(md.len())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if cached_size.is_some() {
+            return Ok(cached_size);
+        }
+        // Range GET trước: CDN tôn trọng Range chỉ trả 1 byte + Content-Range.
+        let resp = self
+            .build_media_get_request(url)?
+            .header("Range", "bytes=0-0")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let content_range = resp
+            .headers()
+            .get("Content-Range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if matches!(status, 404 | 410) {
+            return Err("media_expired".into());
+        }
+        if status == 200 || status == 206 {
+            validate_media_content_type(Path::new(name_hint), &ct)?;
+            return Ok(parse_total_size_from_headers(
+                status,
+                content_range.as_deref(),
+                content_length.as_deref(),
+            ));
+        }
+        if status == 416 {
+            // File 0 byte hoặc CDN từ chối Range → HEAD một lần.
+            let head_resp = self
+                .build_media_request(reqwest::Method::HEAD, url)?
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let h_status = head_resp.status().as_u16();
+            let h_ct = head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let h_cr = head_resp
+                .headers()
+                .get("Content-Range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let h_cl = head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if matches!(h_status, 404 | 410) {
+                return Err("media_expired".into());
+            }
+            if h_status == 405 {
+                let get_resp = self
+                    .build_media_get_request(url)?
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let g_status = get_resp.status().as_u16();
+                let g_ct = get_resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let g_cr = get_resp
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let g_cl = get_resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                if matches!(g_status, 404 | 410) {
+                    return Err("media_expired".into());
+                }
+                if g_status == 200 || g_status == 206 {
+                    validate_media_content_type(Path::new(name_hint), &g_ct)?;
+                    return Ok(parse_total_size_from_headers(
+                        g_status,
+                        g_cr.as_deref(),
+                        g_cl.as_deref(),
+                    ));
+                }
+                return Err(format!("tải media: HTTP {g_status}"));
+            }
+            if h_status == 200 || h_status == 206 {
+                validate_media_content_type(Path::new(name_hint), &h_ct)?;
+                return Ok(parse_total_size_from_headers(
+                    h_status,
+                    h_cr.as_deref(),
+                    h_cl.as_deref(),
+                ));
+            }
+            return Err(format!("tải media: HTTP {h_status}"));
+        }
+        Err(format!("tải media: HTTP {status}"))
+    }
+
     /// Stream trực tiếp từng chunk từ CDN Zalo ra file `.part` trên đĩa rồi rename atomic:
     /// - Không nạp cả file vào RAM (hỗ trợ tệp/video nặng hàng trăm MB / GB).
     /// - Không timeout tổng 90s; chỉ timeout 60s nếu kết nối đứng im không nhận được chunk mới.
     async fn stream_download_to_path(&self, url: &str, dest_path: &Path) -> Result<u64, String> {
+        self.stream_download_to_path_inner(url, dest_path, None).await
+    }
+
+    async fn stream_download_to_path_inner(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, String> {
         use tokio::io::AsyncWriteExt as _;
 
         let parent = dest_path
@@ -940,32 +1705,7 @@ impl AppCore {
             .await
             .map_err(|e| e.to_string())?;
 
-        let cookie_hdr = self
-            .session_parts()
-            .ok()
-            .map(|p| p.cookies.trim().to_string())
-            .unwrap_or_default();
-        let client = zalo_core::proxy::client_builder()
-            .connect_timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut req = client
-            .get(url)
-            .header("Referer", "https://chat.zalo.me/")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.0 Chrome/126.0.0.0 Safari/537.36",
-            );
-        if !cookie_hdr.is_empty() {
-            req = req.header("Cookie", cookie_hdr);
-        }
-        let mut resp = req.send().await.map_err(|e| e.to_string())?;
-        if matches!(resp.status().as_u16(), 404 | 410) {
-            return Err("Tệp không còn trên máy chủ Zalo (đã hết hạn hoặc bị xoá), không thể tải về".into());
-        }
-        if !resp.status().is_success() {
-            return Err(format!("tải media: HTTP {}", resp.status()));
-        }
+        let mut resp = self.open_media_get(url).await?;
         let ct = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -974,6 +1714,9 @@ impl AppCore {
             .to_ascii_lowercase();
         if let Err(reason) = validate_media_content_type(dest_path, &ct) {
             return Err(reason);
+        }
+        if max_bytes.is_some_and(|cap| resp.content_length().is_some_and(|n| n > cap)) {
+            return Err("bỏ qua tự tải (quá 20 MiB)".into());
         }
 
         let tmp = parent.join(format!(".{}.part", nonce()));
@@ -1005,6 +1748,11 @@ impl AppCore {
                         return Err(e.to_string());
                     }
                     total = total.saturating_add(chunk.len() as u64);
+                    if max_bytes.is_some_and(|cap| total > cap) {
+                        drop(writer);
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err("bỏ qua tự tải (quá 20 MiB)".into());
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -2421,30 +3169,13 @@ fn legacy_cache_key(url: &str, width: u32) -> String {
 /// `tt-files-wpa.chat.zalo.me` (asyncfile), trước đây bị chặn
 /// "host media không hợp lệ" với tin đồng bộ từ điện thoại.
 pub fn photo_host_allowed(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "zdn.vn"
-            | "zadn.vn"
-            | "dlfl.vn"
-            | "dlmd.me"
-            | "zedcdn.me"
-            | "bmcdn.me"
-            | "zaloapp.com"
-            | "giphy.com"
-            | "zalo.me"
-            | "img.vietqr.io"
-            | "tile.openstreetmap.org"
-    ) || h.ends_with(".zdn.vn")
-        || h.ends_with(".zadn.vn")
-        || h.ends_with(".dlfl.vn")
-        || h.ends_with(".dlmd.me")
-        || h.ends_with(".zedcdn.me")
-        || h.ends_with(".bmcdn.me")
-        || h.ends_with(".zaloapp.com")
-        || h.ends_with(".giphy.com")
-        || h.ends_with(".tenor.com")
-        || h.ends_with(".zalo.me")
+    zalo_core::qr::photo_host_allowed(host)
+}
+
+/// Chỉ host chính chủ Zalo/VNG mới được đính kèm Cookie phiên Zalo sống.
+/// Host đối tác hiển thị (giphy/tenor/vietqr/osm/bmcdn) tuyệt đối KHÔNG nhận Cookie.
+fn is_zalo_cookie_host(host: &str) -> bool {
+    zalo_core::qr::is_zalo_cookie_host(host)
 }
 
 /// Giải mã mọi định dạng ảnh từ CDN Zalo không cần GTK/GDK:
@@ -2718,11 +3449,27 @@ pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Err("không tạo được thư mục tạm".into())
 }
 
+/// Bộ đếm đơn điệu cho tên file tạm (MED-08): kết hợp pid + seq + timestamp
+/// nano để không bao giờ trùng giữa các luồng/tiến trình, kể cả trên Windows
+/// khi nhiều luồng cùng lấy timestamp trong cùng 1ns.
+static NONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn nonce() -> u128 {
-    SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let seq = NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id() as u128;
+    (pid << 96) | ((seq as u128) << 64) | (nanos & 0xFFFF_FFFF_FFFF_FFFF)
+}
+
+/// Kiểm tra byte ảnh JPEG hợp lệ ở mức khung file: đủ dài, magic `FF D8 FF`
+/// ở đầu và EOI `FF D9` ở cuối (MED-08).
+fn is_valid_jpeg_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && bytes.ends_with(&[0xFF, 0xD9])
 }
 
 fn now_ms() -> i64 {
@@ -3597,6 +4344,68 @@ mod tests {
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn expired_photo_content_type_detection() {
+        assert!(is_expired_photo_content_type("text/html"));
+        assert!(is_expired_photo_content_type("text/html; charset=utf-8"));
+        assert!(is_expired_photo_content_type(" Text/Plain "));
+        assert!(is_expired_photo_content_type("application/json; charset=utf-8"));
+        assert!(is_expired_photo_content_type("application/xml"));
+        assert!(is_expired_photo_content_type("text/xml"));
+        assert!(!is_expired_photo_content_type("image/jpeg"));
+        assert!(!is_expired_photo_content_type("image/png; x=1"));
+        assert!(!is_expired_photo_content_type(""));
+    }
+
+    #[test]
+    fn cached_photo_encoder_uses_jpeg_for_opaque_images() {
+        let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3,
+            2,
+            image::Rgb([10, 20, 30]),
+        ));
+        let rgba_opaque = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            3,
+            2,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        for img in [rgb, rgba_opaque] {
+            let bytes = encode_cached_photo_bytes(&img).expect("encode opaque");
+            assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+            let decoded = image::load_from_memory(&bytes).expect("decode jpeg");
+            assert_eq!((decoded.width(), decoded.height()), (3, 2));
+        }
+    }
+
+    #[test]
+    fn cached_photo_encoder_preserves_png_for_transparent_images() {
+        let mut rgba = image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+        rgba.put_pixel(1, 0, image::Rgba([10, 20, 30, 128]));
+        let img = image::DynamicImage::ImageRgba8(rgba);
+        let bytes = encode_cached_photo_bytes(&img).expect("encode transparent");
+        assert_eq!(&bytes[..4], b"\x89PNG");
+        let decoded = image::load_from_memory(&bytes).expect("decode png");
+        assert_eq!((decoded.width(), decoded.height()), (3, 2));
+        assert!(decoded.to_rgba8().get_pixel(1, 0).0[3] < 255);
+    }
+
+    #[test]
+    fn non_image_error_body_detection() {
+        assert!(looks_like_non_image_error_body(b"<!DOCTYPE html><html>404</html>"));
+        assert!(looks_like_non_image_error_body(b"<html>not found</html>"));
+        assert!(looks_like_non_image_error_body(br#"<?xml version="1.0"?><Error/>"#));
+        assert!(looks_like_non_image_error_body(br#"{"error":"expired"}"#));
+        // BOM + whitespace đầu vẫn nhận diện.
+        assert!(looks_like_non_image_error_body(
+            b"\xEF\xBB\xBF \n\t{\"code\":410}"
+        ));
+        assert!(looks_like_non_image_error_body(b"  <HTML>gone</HTML>"));
+        // Byte ảnh thật / body lạ khác không phải trang lỗi.
+        assert!(!looks_like_non_image_error_body(b"\xFF\xD8\xFF\xE0jpegdata"));
+        assert!(!looks_like_non_image_error_body(b""));
+        assert!(!looks_like_non_image_error_body(b"RIFFxxxxWEBP"));
+    }
+
+    #[test]
     fn file_ext_badge_never_uses_hostname() {
         assert_eq!(file_ext_badge("[HD] Bao cao Q4.pdf", ""), "PDF");
         assert_eq!(file_ext_badge("bao.cao.2026.v1.pdf", ""), "PDF");
@@ -3734,6 +4543,171 @@ mod tests {
         ] {
             assert!(!photo_host_allowed(bad), "{bad} không được phép");
         }
+    }
+
+    #[test]
+    fn zalo_cookie_host_only_official_zalo_vng() {
+        for ok in [
+            "zalo.me",
+            "tt-files-wpa.chat.zalo.me",
+            "f20.zdn.vn",
+            "zadn.vn",
+            "st.zaloapp.com",
+            "file-stal-13.dlfl.vn",
+            "dlmd.me",
+            "video-stal-2.mdchat.me",
+            "zmdcdn.me",
+            "vcdn.vn",
+            "x.zedcdn.me",
+        ] {
+            assert!(is_zalo_cookie_host(ok), "{ok} phải nhận Cookie");
+        }
+        for bad in [
+            "giphy.com",
+            "media.tenor.com",
+            "img.vietqr.io",
+            "tile.openstreetmap.org",
+            "bmcdn.me",
+            "evil-zalo.me",
+            "zalo.me.evil.com",
+            "",
+        ] {
+            assert!(!is_zalo_cookie_host(bad), "{bad} không được nhận Cookie");
+        }
+    }
+
+    #[test]
+    fn media_client_builds_and_redirect_policy_blocks_bad_hops() {
+        let (core, dir) = test_core("media-client-redirect");
+        assert!(core.media_http_client().is_ok());
+        let dlmd = reqwest::Url::parse("https://video-stal-2.dlmd.me/gr/1/2").unwrap();
+        let mdchat = reqwest::Url::parse("https://video-stal-2.mdchat.me/gr/1/2").unwrap();
+        let giphy = reqwest::Url::parse("https://media.giphy.com/media/1/giphy.gif").unwrap();
+        let ok = reqwest::Url::parse("https://f20.zdn.vn/a.jpg").unwrap();
+        let http = reqwest::Url::parse("http://127.0.0.1/a.jpg").unwrap();
+        let ip_https = reqwest::Url::parse("https://169.254.169.254/latest").unwrap();
+        let evil = reqwest::Url::parse("https://evil.example.com/a.jpg").unwrap();
+        assert!(zalo_core::qr::is_allowed_media_redirect(&[], &ok));
+        assert!(zalo_core::qr::is_allowed_media_redirect(&[dlmd.clone()], &mdchat));
+        assert!(!zalo_core::qr::is_allowed_media_redirect(&[dlmd.clone()], &http));
+        assert!(!zalo_core::qr::is_allowed_media_redirect(&[dlmd.clone()], &ip_https));
+        assert!(!zalo_core::qr::is_allowed_media_redirect(&[giphy], &evil));
+        assert!(!zalo_core::qr::is_allowed_media_redirect(&vec![dlmd; 5], &ok));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_photo_response_status_before_mime() {
+        assert_eq!(
+            classify_photo_http_response(404, "image/jpeg"),
+            Err("media_expired")
+        );
+        assert_eq!(
+            classify_photo_http_response(410, "image/jpeg"),
+            Err("media_expired")
+        );
+        for st in [429u16, 500, 502, 503, 504] {
+            let r = classify_photo_http_response(st, "text/html");
+            assert!(r.is_err() && r.unwrap_err() != "media_expired", "{st} html");
+        }
+        assert_eq!(
+            classify_photo_http_response(200, "text/html"),
+            Err("media_expired")
+        );
+        assert_eq!(classify_photo_http_response(200, "image/jpeg"), Ok(()));
+    }
+
+    #[test]
+    fn validate_non_strict_ext_rejects_html_json_bodies() {
+        for name in ["report.pdf", "sheet.xlsx", "archive.zip", "photo.heic"] {
+            let p = Path::new(name);
+            assert!(
+                validate_media_content_type(p, "text/html").is_err(),
+                "{name} html"
+            );
+            assert!(
+                validate_media_content_type(p, "application/json").is_err(),
+                "{name} json"
+            );
+        }
+        assert!(validate_media_content_type(Path::new("index.html"), "text/html").is_ok());
+        assert!(validate_media_content_type(Path::new("data.json"), "application/json").is_ok());
+        assert!(validate_media_content_type(Path::new("notes.txt"), "text/plain").is_ok());
+        assert!(validate_media_content_type(Path::new("report.pdf"), "application/pdf").is_ok());
+    }
+
+    #[test]
+    fn image_has_transparency_zero_copy_variants() {
+        let opaque = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255])),
+        );
+        assert!(!image_has_transparency(&opaque));
+        let translucent = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 254])),
+        );
+        assert!(image_has_transparency(&translucent));
+        let rgb = image::DynamicImage::ImageRgb8(
+            image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])),
+        );
+        assert!(!image_has_transparency(&rgb));
+    }
+
+    #[tokio::test]
+    async fn compact_legacy_png_creates_parent_and_leaves_no_tmp() {
+        use image::ImageEncoder as _;
+        let (core, dir) = test_core("compact-png");
+        clear_legacy_png_compact_tried();
+        // Ảnh gradient mịn nhưng PNG ghi kiểu NoFilter (như Fast-PNG cũ không
+        // lọc tốt): bản gốc phình to, JPEG q92 nhỏ hơn một nửa.
+        let mut img = image::RgbImage::new(256, 256);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x + y) % 256) as u8,
+                ((x * 2 + y) % 256) as u8,
+                ((x + y * 2) % 256) as u8,
+            ]);
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(
+            img.as_raw(),
+            256,
+            256,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+        // Thư mục cha chưa tồn tại: compact phải tự `create_dir_all` trước khi ghi.
+        let cache_path = dir.join("missing").join("nested").join("img-orig.bin");
+        let uniq = format!("compact-test-{}", std::process::id());
+        maybe_compact_legacy_png_bg(
+            core.clone(),
+            core.session_guard(),
+            cache_path.clone(),
+            uniq,
+            &png,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left_tmp = std::fs::read_dir(cache_path.parent().unwrap())
+                .map(|rd| {
+                    rd.flatten()
+                        .any(|e| e.file_name().to_string_lossy().contains(".compact."))
+                })
+                .unwrap_or(false);
+            let replaced = std::fs::read(&cache_path)
+                .map(|b| b.starts_with(&[0xFF, 0xD8, 0xFF]) && b.len() < png.len() / 2)
+                .unwrap_or(false);
+            if replaced && !left_tmp {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "compact không hoàn tất");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3924,6 +4898,303 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_media_preview_returns_bounded_photos_and_files_without_links() {
+        let (core, dir) = test_core("thread-preview");
+        for i in 1..=3i64 {
+            core.db.cache_message(
+                "t1",
+                "them",
+                "An",
+                "[Ảnh]",
+                1_000 * i,
+                Some(&format!("m{i}")),
+                Some(&format!("c{i}")),
+                "chat.photo",
+                &format!(
+                    r#"{{"thumb":"https://a.zdn.vn/t{i}.jpg","href":"https://a.zdn.vn/f{i}.jpg"}}"#
+                ),
+            );
+        }
+        for i in 1..=2i64 {
+            core.db.cache_message(
+                "t1",
+                "them",
+                "An",
+                &format!("doc{i}.pdf"),
+                2_000 * i,
+                Some(&format!("fm{i}")),
+                None,
+                "share.file",
+                &format!(r#"{{"title":"doc{i}.pdf","href":"https://a.zdn.vn/doc{i}.pdf"}}"#),
+            );
+        }
+        core.db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "link",
+            9_000,
+            Some("lm1"),
+            None,
+            "chat.link",
+            r#"{"href":"https://example.com/page","title":"Page"}"#,
+        );
+        let v = core
+            .thread_media_preview("t1", 2, 1)
+            .await
+            .expect("thread_media_preview");
+        assert_eq!(v["photos"].as_array().unwrap().len(), 2);
+        assert_eq!(v["files"].as_array().unwrap().len(), 1);
+        assert_eq!(v["links"].as_array().unwrap().len(), 0);
+        // Giới hạn được clamp chặt: 0 -> 1.
+        let v1 = core
+            .thread_media_preview("t1", 0, 0)
+            .await
+            .expect("thread_media_preview clamp");
+        assert_eq!(v1["photos"].as_array().unwrap().len(), 1);
+        assert_eq!(v1["files"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_media_preview_query_uses_thread_type_ts_index() {
+        let (core, dir) = test_core("thread-type-index");
+        let plan: Vec<String> = core
+            .db
+            .with_read(|conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "EXPLAIN QUERY PLAN SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts, \
+                         COALESCE(msg_id,''), COALESCE(cli_msg_id,'') \
+                         FROM messages \
+                         WHERE thread_id=?1 AND msg_type=?2 \
+                           AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0 \
+                         ORDER BY ts DESC LIMIT ?3",
+                    )
+                    .expect("prepare EXPLAIN");
+                let iter = stmt
+                    .query_map(rusqlite::params!["t1", "chat.photo", 6i64], |r| {
+                        r.get::<_, String>(3)
+                    })
+                    .expect("query EXPLAIN");
+                iter.flatten().collect::<Vec<String>>()
+            })
+            .expect("with_read EXPLAIN");
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("idx_messages_thread_type_ts"),
+            "phải dùng idx_messages_thread_type_ts, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("idx_messages_thread_ts_id"),
+            "không được quét qua idx_messages_thread_ts_id, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "không được sort tạm (index đã sắp theo ts DESC), got:\n{joined}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_media_finds_typed_and_text_links_in_recent_window() {
+        let (core, dir) = test_core("thread-links");
+        core.db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "link",
+            3_000,
+            Some("lm1"),
+            None,
+            "chat.link",
+            r#"{"href":"https://example.com/typed","title":"Typed"}"#,
+        );
+        core.db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "xem https://example.com/text-link nhé",
+            2_000,
+            Some("tm1"),
+            None,
+            "chat.text",
+            "",
+        );
+        core.db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "không có link",
+            1_000,
+            Some("tm2"),
+            None,
+            "chat.text",
+            "",
+        );
+        core.db.cache_message(
+            "t2",
+            "them",
+            "Bình",
+            "https://example.com/other-thread",
+            4_000,
+            Some("om1"),
+            None,
+            "chat.text",
+            "",
+        );
+        let v = core.thread_media("t1").await.expect("thread_media");
+        let urls: Vec<&str> = v["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["url"].as_str())
+            .collect();
+        assert!(urls.contains(&"https://example.com/typed"), "{urls:?}");
+        assert!(
+            urls.contains(&"https://example.com/text-link"),
+            "{urls:?}"
+        );
+        assert_eq!(urls.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_media_orders_links_by_ts_desc_across_typed_and_text() {
+        // MED-07: plain-text link mới (ts=2000) đứng trước typed `chat.link`
+        // cũ (ts=1000) — thứ tự thời gian chung, không gom theo nhóm nguồn.
+        let (core, dir) = test_core("thread-links-order");
+        core.db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "link cũ",
+            1_000,
+            Some("lm-old"),
+            None,
+            "chat.link",
+            r#"{"href":"https://example.com/typed-old","title":"Typed old"}"#,
+        );
+        core.db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "xem https://example.com/text-new nhé",
+            2_000,
+            Some("tm-new"),
+            None,
+            "chat.text",
+            "",
+        );
+        let v = core.thread_media("t1").await.expect("thread_media");
+        let urls: Vec<&str> = v["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["url"].as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/text-new",
+                "https://example.com/typed-old"
+            ],
+            "links phải sort ts DESC chung: {urls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looks_like_non_image_error_body_covers_spaced_json_and_error_tag() {
+        assert!(looks_like_non_image_error_body(
+            br#"{ "error": "expired" }"#
+        ));
+        assert!(looks_like_non_image_error_body(b"<error>gone</error>"));
+        assert!(looks_like_non_image_error_body(b"  <ERROR code=1>"));
+    }
+
+    #[test]
+    fn nonce_is_unique_across_calls() {
+        // MED-08: pid+seq+timestamp nano không bao giờ trùng trong cùng tiến trình.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(seen.insert(nonce()), "nonce trùng lặp");
+        }
+    }
+
+    #[test]
+    fn parse_total_size_from_headers_handles_range_and_length() {
+        assert_eq!(
+            parse_total_size_from_headers(206, Some("bytes 0-0/1048576"), None),
+            Some(1048576)
+        );
+        assert_eq!(
+            parse_total_size_from_headers(200, None, Some("12345")),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_total_size_from_headers(206, Some("bytes 0-0/*"), None),
+            None
+        );
+        assert_eq!(parse_total_size_from_headers(200, None, None), None);
+        assert_eq!(
+            parse_total_size_from_headers(404, Some("bytes 0-0/10"), Some("10")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn check_media_available_validates_input_and_skips_network_for_cache() {
+        use base64::Engine as _;
+        let (core, dir) = test_core("check-media");
+        core.ctx.lock().unwrap().uid = Some("u_chk".into());
+
+        let err = core
+            .check_media_available("http://f20.zdn.vn/files/a.pdf", "a.pdf")
+            .await
+            .unwrap_err();
+        assert!(err.contains("https"), "nhận: {err}");
+        let err = core
+            .check_media_available("https://evil.example.com/a.pdf", "a.pdf")
+            .await
+            .unwrap_err();
+        assert!(err.contains("host"), "nhận: {err}");
+
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nqr")
+        );
+        core.check_media_available(&data_uri, "qr.png")
+            .await
+            .expect("data uri không cần mạng");
+
+        let url = "https://f20.zdn.vn/files/het-han.pdf?key=tmp";
+        let fk = media_file_key(url);
+        let managed_dir = core.account_files_dir().join("t1").join(short_key_hash(&fk));
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_path = managed_dir.join("het-han.pdf");
+        std::fs::write(&managed_path, b"PDF-CACHED").unwrap();
+        core.db.upsert_local_file(&crate::db::LocalFileRow {
+            file_key: fk,
+            thread_id: "t1".into(),
+            msg_id: "m-han".into(),
+            kind: "file".into(),
+            file_name: "het-han.pdf".into(),
+            local_path: managed_path.to_string_lossy().into_owned(),
+            size_bytes: 10,
+            downloaded_at: 1000,
+            last_accessed_at: 1000,
+        });
+        let cached = core
+            .check_media_available(url, "het-han.pdf")
+            .await
+            .expect("bản đã lưu trên máy không cần kiểm tra mạng");
+        assert_eq!(cached, Some(10));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4281,6 +5552,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn photo_thumb_small_raw_creates_compact_t256_cache_for_large_opaque_and_skips_alpha() {
+        let (core, dir) = test_core("t256");
+        core.ctx.lock().unwrap().uid = Some("u_t256".into());
+        let thumbs = core.account_thumbs_dir();
+        std::fs::create_dir_all(&thumbs).unwrap();
+
+        fn noise_png_alpha(alpha: u8) -> Vec<u8> {
+            let mut img = image::RgbaImage::new(640, 480);
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                let mut s: u32 = x
+                    .wrapping_mul(374_761_393)
+                    .wrapping_add(y.wrapping_mul(668_265_263));
+                s = (s ^ (s >> 13)).wrapping_mul(1_274_126_177);
+                let a = (s >> 24) as u8;
+                let b = ((s >> 16) ^ s) as u8;
+                let c = ((s >> 8) ^ (s >> 3)) as u8;
+                *px = image::Rgba([a, b, c, alpha]);
+            }
+            let dyn_img = image::DynamicImage::ImageRgba8(img);
+            let mut bytes = Vec::new();
+            dyn_img
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .expect("encode png");
+            bytes
+        }
+
+        // Ảnh đục lớn (>64 KiB): tạo `<key>-t256.jpg` cạnh ≤256, JPEG nhỏ hơn nhiều.
+        let url = "https://photo.zdn.vn/t256/opaque.jpg";
+        let raw_opaque = noise_png_alpha(255);
+        assert!(raw_opaque.len() > 64 * 1024, "png đục phải >64 KiB");
+        let key = cache_key(url, 0);
+        std::fs::write(thumbs.join(format!("{key}-orig.bin")), &raw_opaque).unwrap();
+        let thumb_path = thumbs.join(format!("{key}-t256.jpg"));
+        let small1 = core
+            .photo_thumb_small_raw(url)
+            .await
+            .expect("photo_thumb_small_raw opaque");
+        assert!(thumb_path.exists(), "phải tạo file -t256.jpg");
+        let on_disk = std::fs::read(&thumb_path).unwrap();
+        assert_eq!(small1, on_disk);
+        assert!(
+            on_disk.len() < raw_opaque.len() / 2,
+            "t256 ({}) phải nhỏ hơn nhiều so với gốc ({})",
+            on_disk.len(),
+            raw_opaque.len()
+        );
+        let decoded = image::load_from_memory(&on_disk).expect("decode t256");
+        assert_eq!((decoded.width(), decoded.height()), (256, 192));
+        assert!(decoded.width().max(decoded.height()) <= 256);
+        // Lần 2 đọc trực tiếp từ `-t256.jpg`.
+        let small2 = core
+            .photo_thumb_small_raw(url)
+            .await
+            .expect("photo_thumb_small_raw lần 2");
+        assert_eq!(small2, on_disk);
+
+        // MED-08: file `-t256.jpg` bị hỏng trên đĩa phải tự hồi phục — bị xoá
+        // và tái tạo thành JPEG hợp lệ từ bản gốc thay vì trả byte hỏng mãi.
+        std::fs::write(&thumb_path, b"corrupt").unwrap();
+        assert!(!is_valid_jpeg_bytes(b"corrupt"));
+        assert!(!is_valid_jpeg_bytes(b""));
+        assert!(!is_valid_jpeg_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]));
+        assert!(is_valid_jpeg_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]));
+        let small3 = core
+            .photo_thumb_small_raw(url)
+            .await
+            .expect("photo_thumb_small_raw hồi phục từ cache hỏng");
+        assert!(is_valid_jpeg_bytes(&small3), "byte trả về phải là JPEG hợp lệ");
+        let healed = std::fs::read(&thumb_path).unwrap();
+        assert!(is_valid_jpeg_bytes(&healed), "file -t256.jpg phải được tái tạo hợp lệ");
+        assert_eq!(small3, healed);
+
+        // Ảnh lớn có alpha: KHÔNG tạo `-t256.jpg`, giữ nguyên PNG có alpha.
+        let url_a = "https://photo.zdn.vn/t256/alpha.png";
+        let raw_alpha = noise_png_alpha(100);
+        assert!(raw_alpha.len() > 64 * 1024, "png alpha phải >64 KiB");
+        let key_a = cache_key(url_a, 0);
+        std::fs::write(thumbs.join(format!("{key_a}-orig.bin")), &raw_alpha).unwrap();
+        let thumb_a = thumbs.join(format!("{key_a}-t256.jpg"));
+        let got_a = core
+            .photo_thumb_small_raw(url_a)
+            .await
+            .expect("photo_thumb_small_raw alpha");
+        assert!(!thumb_a.exists(), "ảnh alpha không được tạo -t256.jpg");
+        assert_eq!(got_a, raw_alpha);
+        let decoded_a = image::load_from_memory(&got_a).expect("decode alpha gốc");
+        assert_eq!(decoded_a.to_rgba8().get_pixel(0, 0).0[3], 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn export_media_to_path_preserves_managed_local_file_entry() {
         let (core, dir) = test_core("save-as-preserve");
         core.ctx.lock().unwrap().uid = Some("u_exp".into());
@@ -4549,12 +5914,32 @@ fn is_strict_media_ext(ext: &str) -> bool {
     matches!(
         ext,
         "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "jpg" | "jpeg" | "png" | "webp" | "gif"
-            | "m4a" | "mp3" | "aac" | "ogg"
+            | "m4a" | "mp3" | "aac" | "ogg" | "heic" | "heif" | "avif" | "jxl" | "bmp"
     )
 }
 
 fn is_video_ext(ext: &str) -> bool {
     matches!(ext, "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi")
+}
+
+/// Suy kích thước tổng từ header probe: `206` ưu tiên `Content-Range`
+/// (`bytes 0-0/12345` → `12345`, `*` → `None`), `200` dùng `Content-Length`.
+fn parse_total_size_from_headers(
+    status: u16,
+    content_range: Option<&str>,
+    content_length: Option<&str>,
+) -> Option<u64> {
+    if status == 206 {
+        let total = content_range?.rsplit('/').next()?.trim();
+        if total == "*" || total.is_empty() {
+            return None;
+        }
+        return total.parse::<u64>().ok();
+    }
+    if status == 200 {
+        return content_length?.trim().parse::<u64>().ok();
+    }
+    None
 }
 
 /// Kiểm tra header `Content-Type` khi tải media để tránh lưu trang lỗi HTML/JSON (HTTP 200) thành tệp `.mp4`/ảnh hỏng (#37).
@@ -4564,19 +5949,37 @@ fn validate_media_content_type(dest_path: &Path, content_type: &str) -> Result<(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !is_strict_media_ext(&ext) {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let err = || {
+        format!(
+            "CDN trả về nội dung lỗi ({ct}) thay vì tệp media — liên kết có thể đã hết hạn"
+        )
+    };
+    if is_strict_media_ext(&ext) {
+        if matches!(
+            ct.as_str(),
+            "text/html" | "text/plain" | "application/json" | "application/xml" | "text/xml"
+        ) {
+            return Err(err());
+        }
         return Ok(());
     }
-    let ct = content_type.trim();
-    if ct.starts_with("text/html")
-        || ct.starts_with("text/plain")
-        || ct.starts_with("application/json")
-        || ct.starts_with("application/xml")
-        || ct.starts_with("text/xml")
+    // HIGH-05: đuôi tài liệu/lưu trữ (.pdf/.docx/.zip…) vẫn phải chặn trang lỗi
+    // HTML/XML/JSON của CDN, trừ khi đuôi tương ứng hợp lệ với MIME đó.
+    if matches!(ct.as_str(), "text/html" | "application/xml" | "text/xml")
+        && !matches!(ext.as_str(), "html" | "htm" | "xhtml" | "xml" | "svg")
     {
-        return Err(format!(
-            "CDN trả về nội dung lỗi ({ct}) thay vì tệp media — liên kết có thể đã hết hạn"
-        ));
+        return Err(err());
+    }
+    if ct == "application/json"
+        && !matches!(ext.as_str(), "json" | "jsonl" | "geojson" | "har" | "map")
+    {
+        return Err(err());
     }
     Ok(())
 }

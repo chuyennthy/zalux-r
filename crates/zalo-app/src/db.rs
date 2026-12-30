@@ -1947,6 +1947,14 @@ fn content_mentions_uid(content: &str, uid: &str) -> bool {
     }
 }
 
+/// Escape các ký tự wildcard của `LIKE` (`\`, `%`, `_`) để id chứa `_`/`%`
+/// chỉ khớp đúng chính nó khi dùng `content LIKE ? ESCAPE '\'` (MED-07).
+fn escape_sql_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 impl Db {
     /// UID tài khoản sở hữu phiên DB hiện tại (`None` khi chưa gắn tài khoản hoặc đã `switch_to_empty`).
     pub fn current_owner_uid(&self) -> Option<String> {
@@ -4381,7 +4389,36 @@ fn merge_call_content(old: &str, new: &str) -> String {
         if thread_id.is_empty() || frontier.is_empty() {
             return Ok(Vec::new());
         }
-        self.with_read(|conn| -> Result<Vec<Value>, String> {
+        self.with_bg_read(|conn| -> Result<Vec<Value>, String> {
+            // Thu hẹp phạm vi quét theo thời điểm tin gốc (range seek trên
+            // `idx_messages_thread_ts_id`) thay vì quét toàn bộ hội thoại bằng
+            // nhiều `content LIKE`. Tra `root_ts` bằng index `O(log N)` trên
+            // `msg_id`/`cli_msg_id` (ép bằng `+thread_id` như quy ước `db.rs`),
+            // chừa biên 30 phút cho lệch đồng hồ; reply hợp lệ luôn đến sau tin gốc.
+            let mut root_ts: i64 = 0;
+            if !root_msg.is_empty() && root_msg != "0" {
+                if let Ok(ts) = conn.query_row(
+                    "SELECT ts FROM messages WHERE msg_id = ?1 AND msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
+                    rusqlite::params![root_msg, thread_id],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    root_ts = ts;
+                }
+            }
+            if root_ts == 0 && !root_cli.is_empty() && root_cli != "0" {
+                if let Ok(ts) = conn.query_row(
+                    "SELECT ts FROM messages WHERE cli_msg_id = ?1 AND cli_msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
+                    rusqlite::params![root_cli, thread_id],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    root_ts = ts;
+                }
+            }
+            let min_ts: i64 = if root_ts > 0 {
+                root_ts.saturating_sub(1_800_000)
+            } else {
+                0
+            };
             let mut deleted = deleted_msg_ids_from_conn(conn, thread_id);
             if let Ok(g) = self.deleted_ids.lock() {
                 for k in g.iter() {
@@ -4410,9 +4447,11 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 depth += 1;
                 let mut patterns: Vec<String> = Vec::new();
                 for id in &frontier {
+                    // MED-07: escape wildcard để `abc_1` không khớp nhầm `abcX1`.
+                    let esc_id = escape_sql_like(id);
                     for key in ["msgId", "cliMsgId", "qmsgId", "globalMsgId"] {
-                        patterns.push(format!("%\"{key}\":\"{id}\"%"));
-                        patterns.push(format!("%\"{key}\": \"{id}\"%"));
+                        patterns.push(format!("%\"{key}\":\"{esc_id}\"%"));
+                        patterns.push(format!("%\"{key}\": \"{esc_id}\"%"));
                     }
                 }
                 if patterns.is_empty() {
@@ -4420,14 +4459,22 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 }
                 let cond = patterns
                     .iter()
-                    .map(|_| "content LIKE ?")
+                    .map(|_| "content LIKE ? ESCAPE '\\'")
                     .collect::<Vec<_>>()
                     .join(" OR ");
-                let sql = format!(
-                    "SELECT direction, text, sender, COALESCE(sender_uid,''), ts, msg_type, content, \
-                            COALESCE(msg_id,''), COALESCE(cli_msg_id,''), COALESCE(hidden,0), COALESCE(trashed,0) \
-                     FROM messages WHERE thread_id = ?1 AND ({cond}) ORDER BY ts DESC LIMIT 200"
-                );
+                let sql = if min_ts > 0 {
+                    format!(
+                        "SELECT direction, text, sender, COALESCE(sender_uid,''), ts, msg_type, content, \
+                                COALESCE(msg_id,''), COALESCE(cli_msg_id,''), COALESCE(hidden,0), COALESCE(trashed,0) \
+                         FROM messages WHERE thread_id = ?1 AND ts >= ?2 AND ({cond}) ORDER BY ts DESC LIMIT 200"
+                    )
+                } else {
+                    format!(
+                        "SELECT direction, text, sender, COALESCE(sender_uid,''), ts, msg_type, content, \
+                                COALESCE(msg_id,''), COALESCE(cli_msg_id,''), COALESCE(hidden,0), COALESCE(trashed,0) \
+                         FROM messages WHERE thread_id = ?1 AND ({cond}) ORDER BY ts DESC LIMIT 200"
+                    )
+                };
                 let mut wide = true;
                 let mut stmt = match conn.prepare_cached(&sql) {
                     Ok(s) => s,
@@ -4439,9 +4486,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         conn.prepare_cached(&sql2).map_err(|e| e.to_string())?
                     }
                 };
-                let mut params: Vec<String> = vec![thread_id.to_string()];
+                let mut params: Vec<rusqlite::types::Value> =
+                    vec![rusqlite::types::Value::Text(thread_id.to_string())];
+                if min_ts > 0 {
+                    params.push(rusqlite::types::Value::Integer(min_ts));
+                }
                 for p in &patterns {
-                    params.push(p.clone());
+                    params.push(rusqlite::types::Value::Text(p.clone()));
                 }
                 let refs: Vec<&dyn rusqlite::ToSql> =
                     params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
@@ -11793,6 +11844,115 @@ mod tests {
         let rows = db.messages_quoting("t1", "m1", "c1").expect("query");
         let ids: Vec<&str> = rows.iter().filter_map(|r| r["msgId"].as_str()).collect();
         assert_eq!(ids, vec!["m2", "m3", "m4"], "phải gom đệ quy mọi nhánh trả lời");
+    }
+
+    #[test]
+    fn messages_quoting_bounds_scan_by_root_ts_with_skew_margin() {
+        let dir = TempDir::new("quoting-bounds");
+        let db = Db::open(&dir.0).expect("open db");
+        // Tin ảnh gốc tại ts=1_000_000_000; biên dưới = root_ts - 1_800_000 = 998_200_000 (MED-07).
+        db.cache_message("t1", "them", "An", "[Ảnh]", 1_000_000_000, Some("m1"), Some("c1"), "chat.photo", "");
+        db.cache_message(
+            "t1",
+            "them",
+            "Bình",
+            "reply hợp lệ",
+            1_000_005_000,
+            Some("m2"),
+            Some("c2"),
+            "webchat",
+            r#"{"text":"reply hợp lệ","quote":{"msgId":"m1"}}"#,
+        );
+        // Reply lệch đồng hồ nhẹ, vẫn trong biên an toàn 30 phút trước tin gốc.
+        db.cache_message(
+            "t1",
+            "me",
+            "Tôi",
+            "reply lệch đồng hồ nhẹ",
+            999_900_000,
+            Some("m3"),
+            Some("c3"),
+            "webchat",
+            r#"{"text":"reply lệch đồng hồ nhẹ","quote":{"msgId":"m1"}}"#,
+        );
+        // Tin giả cũ hơn 10 ngày, dù quote tin gốc vẫn bị loại bởi `min_ts`.
+        db.cache_message(
+            "t1",
+            "them",
+            "An",
+            "tin cũ giả",
+            100_000_000,
+            Some("m4"),
+            Some("c4"),
+            "webchat",
+            r#"{"text":"tin cũ giả","quote":{"msgId":"m1"}}"#,
+        );
+
+        let rows = db.messages_quoting("t1", "m1", "c1").expect("query");
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["msgId"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["m3", "m2"],
+            "chỉ 2 tin trong biên `min_ts` (gồm lệch đồng hồ nhẹ) được tìm, tin cũ ngoài biên bị bỏ qua: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn messages_quoting_escapes_underscore_wildcard_in_id() {
+        // MED-07: id `abc_1` có `_` (wildcard 1 ký tự trong LIKE) không được
+        // khớp nhầm reply trích dẫn `abcX1`.
+        assert_eq!(escape_sql_like("abc_1"), "abc\\_1");
+        assert_eq!(escape_sql_like("a%b\\c"), "a\\%b\\\\c");
+        let dir = TempDir::new("quoting-escape");
+        let db = Db::open(&dir.0).expect("open db");
+        db.cache_message("t1", "them", "An", "[Ảnh]", 1_000, Some("abc_1"), Some("c1"), "chat.photo", "");
+        db.cache_message(
+            "t1",
+            "them",
+            "Bình",
+            "trả lời đúng",
+            2_000,
+            Some("m2"),
+            Some("c2"),
+            "webchat",
+            r#"{"quote":{"msgId":"abc_1"}}"#,
+        );
+        db.cache_message(
+            "t1",
+            "them",
+            "Cường",
+            "trả lời nhầm id",
+            3_000,
+            Some("m3"),
+            Some("c3"),
+            "webchat",
+            r#"{"quote":{"msgId":"abcX1"}}"#,
+        );
+        let rows = db.messages_quoting("t1", "abc_1", "").expect("query");
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["msgId"].as_str()).collect();
+        assert_eq!(ids, vec!["m2"], "chỉ reply đúng abc_1 được tìm: {rows:?}");
+    }
+
+    #[test]
+    fn messages_quoting_without_root_ts_still_finds_replies() {
+        // MED-07: không tìm thấy tin gốc (`root_ts == 0`) vẫn quét được reply
+        // (min_ts = 0), không bỏ sót âm thầm.
+        let dir = TempDir::new("quoting-no-root");
+        let db = Db::open(&dir.0).expect("open db");
+        db.cache_message(
+            "t1",
+            "them",
+            "Bình",
+            "reply tới tin đã bị xoá khỏi máy",
+            2_000,
+            Some("m2"),
+            Some("c2"),
+            "webchat",
+            r#"{"quote":{"msgId":"ghost1"}}"#,
+        );
+        let rows = db.messages_quoting("t1", "ghost1", "").expect("query");
+        assert_eq!(rows.len(), 1, "vẫn tìm thấy reply khi root_ts == 0: {rows:?}");
+        assert_eq!(rows[0]["msgId"], "m2");
     }
 
     #[test]

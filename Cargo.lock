@@ -1988,6 +1988,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fast_image_resize"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f056f6b866ac980e0ebf973c6579170fa03285cb79d448435bd4d8fa2a74b511"
+dependencies = [
+ "cfg-if",
+ "document-features",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9849,6 +9861,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
+ "fast_image_resize",
  "flate2",
  "futures-lite",
  "getrandom 0.3.4",
@@ -9933,6 +9946,7 @@ dependencies = [
  "block2 0.6.2",
  "cpal",
  "embed-resource",
+ "fast_image_resize",
  "futures-lite",
  "gpui-component",
  "gpui-pre",
@@ -9975,6 +9989,8 @@ dependencies = [
  "zalo-core",
  "zbus 6.5.0",
  "zip",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

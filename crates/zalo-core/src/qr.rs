@@ -126,6 +126,160 @@ pub fn qr_http_client() -> Result<reqwest::Client> {
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 
+/// Chỉ host CDN Zalo & đối tác hiển thị ảnh chính thức (VNG/Zalo/Báo Mới + sticker/GIF/QR/OSM);
+/// kiểm tra cả host gốc và subdomain. Đây là nguồn chân lý duy nhất cho tầng media
+/// (`zalo-app::media::photo_host_allowed` gọi lại hàm này).
+pub fn photo_host_allowed(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "zdn.vn"
+            | "zadn.vn"
+            | "dlfl.vn"
+            | "dlmd.me"
+            | "mdchat.me"
+            | "zmdcdn.me"
+            | "vcdn.vn"
+            | "zedcdn.me"
+            | "bmcdn.me"
+            | "zaloapp.com"
+            | "giphy.com"
+            | "zalo.me"
+            | "img.vietqr.io"
+            | "tile.openstreetmap.org"
+    ) || h.ends_with(".zdn.vn")
+        || h.ends_with(".zadn.vn")
+        || h.ends_with(".dlfl.vn")
+        || h.ends_with(".dlmd.me")
+        || h.ends_with(".mdchat.me")
+        || h.ends_with(".zmdcdn.me")
+        || h.ends_with(".vcdn.vn")
+        || h.ends_with(".zedcdn.me")
+        || h.ends_with(".bmcdn.me")
+        || h.ends_with(".zaloapp.com")
+        || h.ends_with(".giphy.com")
+        || h.ends_with(".tenor.com")
+        || h.ends_with(".zalo.me")
+}
+
+/// Chỉ host chính chủ Zalo/VNG mới được đính kèm Cookie phiên Zalo sống và được
+/// phép chuyển hướng sang edge CDN công cộng HTTPS cổng 443 khi VNG xoay tên miền
+/// (ví dụ `video-stal-*.dlmd.me` -> `video-stal-*.mdchat.me`).
+/// Host đối tác hiển thị (giphy/tenor/vietqr/osm/bmcdn) tuyệt đối KHÔNG nhận Cookie.
+pub fn is_zalo_cookie_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "zalo.me"
+            | "zdn.vn"
+            | "zadn.vn"
+            | "zaloapp.com"
+            | "dlfl.vn"
+            | "dlmd.me"
+            | "mdchat.me"
+            | "zmdcdn.me"
+            | "vcdn.vn"
+            | "zedcdn.me"
+    ) || h.ends_with(".zalo.me")
+        || h.ends_with(".zdn.vn")
+        || h.ends_with(".zadn.vn")
+        || h.ends_with(".zaloapp.com")
+        || h.ends_with(".dlfl.vn")
+        || h.ends_with(".dlmd.me")
+        || h.ends_with(".mdchat.me")
+        || h.ends_with(".zmdcdn.me")
+        || h.ends_with(".vcdn.vn")
+        || h.ends_with(".zedcdn.me")
+}
+
+/// Kiểm tra tên miền đích redirect là tên miền công cộng hợp lệ (chặn SSRF tới
+/// IP thô IPv4/IPv6, loopback, mạng LAN/nội bộ, hostname không có dấu chấm, cổng lạ).
+fn is_public_https_redirect_host(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || !url.port().is_none_or(|p| p == 443) {
+        return false;
+    }
+    let Some(url::Host::Domain(dom)) = url.host() else {
+        return false;
+    };
+    let h = dom.trim_end_matches('.').to_ascii_lowercase();
+    if !h.contains('.')
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".lan")
+        || h.ends_with(".home")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".corp")
+        || h.ends_with(".localdomain")
+        || h.ends_with(".arpa")
+    {
+        return false;
+    }
+    h.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Kiểm tra thuần một bước redirect media:
+/// - Tối đa 5 hop, bắt buộc `https` và cổng mặc định 443.
+/// - Mọi đích trong [`photo_host_allowed`] đều hợp lệ (`mdchat.me`, `zdn.vn`, ...).
+/// - Nếu nguồn khởi phát là CDN chính chủ Zalo/VNG (`is_zalo_cookie_host`), cho
+///   phép chuyển hướng sang tên miền công cộng hợp lệ (chặn toàn bộ IP/LAN/nội bộ
+///   chống SSRF; `reqwest` tự động gỡ `Cookie` khi đổi host) để không vỡ video/tệp
+///   khi VNG xoay tên miền edge.
+/// - Nguồn đối tác thứ ba (`giphy`, `tenor`, `vietqr`, `osm`, `bmcdn`) bị khóa
+///   chặt trong [`photo_host_allowed`].
+pub fn is_allowed_media_redirect(previous: &[reqwest::Url], url: &reqwest::Url) -> bool {
+    if previous.len() >= 5 || url.scheme() != "https" || !url.port().is_none_or(|p| p == 443) {
+        return false;
+    }
+    if photo_host_allowed(url.host_str().unwrap_or("")) {
+        return true;
+    }
+    let from_zalo = previous
+        .first()
+        .and_then(|u| u.host_str())
+        .is_some_and(is_zalo_cookie_host);
+    from_zalo && is_public_https_redirect_host(url)
+}
+
+/// Chính sách redirect an toàn cho mọi HTTP client tải media: tối đa 5 hop,
+/// chặn tuyệt đối downgrade HTTP / IP thô / loopback / LAN / thoát allowlist từ
+/// host bên thứ ba, đồng thời hỗ trợ chuyển hướng CDN chính chủ Zalo (`dlmd.me` -> `mdchat.me`).
+pub fn safe_media_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if is_allowed_media_redirect(attempt.previous(), attempt.url()) {
+            attempt.follow()
+        } else if attempt.previous().len() >= 5 {
+            attempt.error("quá nhiều bước chuyển hướng media")
+        } else {
+            attempt.error("chuyển hướng media tới host không hợp lệ")
+        }
+    })
+}
+
+/// HTTP client riêng cho làn tải ảnh (`photo_raw`/`photo_thumb`):
+/// pool idle lớn theo host + timeout ngắn để nhiều nhóm tải ảnh song song
+/// không nghẽn hàng đợi trên client dùng chung của API.
+pub fn media_http_client() -> Result<reqwest::Client> {
+    let b = crate::proxy::client_builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(20))
+        .http1_only()
+        .redirect(safe_media_redirect_policy())
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .cookie_store(false)
+        .user_agent(crate::context::PC_USER_AGENT);
+    b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
+}
+
 pub fn http_client() -> Result<reqwest::Client> {
     let b = crate::proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -965,5 +1119,53 @@ mod tests {
             "data": null
         });
         assert!(!matches!(classify_scan_response(&resp, false), QrStatus::NewQr { .. }));
+    }
+
+    #[test]
+    fn safe_media_redirect_blocks_http_and_unknown_hosts() {
+        let zalo_orig = reqwest::Url::parse("https://video-stal-2.dlmd.me/gr/abc/xyz").unwrap();
+        let mdchat_1 = reqwest::Url::parse("https://video-stal-2.mdchat.me/gr/abc/xyz").unwrap();
+        let mdchat_2 =
+            reqwest::Url::parse("https://video-stal-2-te-vnso-cm-17.mdchat.me/gr/abc/xyz").unwrap();
+        let future_vng = reqwest::Url::parse("https://video-edge.zalo-storage.me/gr/abc").unwrap();
+        let giphy_orig = reqwest::Url::parse("https://media.giphy.com/media/abc/giphy.gif").unwrap();
+        let ok = reqwest::Url::parse("https://f20.zdn.vn/a.jpg").unwrap();
+        let http = reqwest::Url::parse("http://f20.zdn.vn/a.jpg").unwrap();
+        let evil = reqwest::Url::parse("https://evil.example.com/a.jpg").unwrap();
+        let local_http = reqwest::Url::parse("http://127.0.0.1:8080/a.jpg").unwrap();
+        let local_ip = reqwest::Url::parse("https://127.0.0.1/a.jpg").unwrap();
+        let meta_ip = reqwest::Url::parse("https://169.254.169.254/latest/meta-data").unwrap();
+        let v6_local = reqwest::Url::parse("https://[::1]/a.jpg").unwrap();
+        let intranet = reqwest::Url::parse("https://db.internal/a.jpg").unwrap();
+        let weird_port = reqwest::Url::parse("https://video-stal-2.mdchat.me:8443/a.mp4").unwrap();
+
+        // Chuỗi redirect thật của video Zalo (`dlmd.me -> mdchat.me -> edge.mdchat.me`).
+        assert!(is_allowed_media_redirect(&[zalo_orig.clone()], &mdchat_1));
+        assert!(is_allowed_media_redirect(
+            &[zalo_orig.clone(), mdchat_1.clone()],
+            &mdchat_2
+        ));
+        // CDN chính chủ Zalo xoay sang tên miền công cộng HTTPS mới vẫn chạy, nhưng chặn SSRF.
+        assert!(is_allowed_media_redirect(&[zalo_orig.clone()], &future_vng));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &http));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &local_http));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &local_ip));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &meta_ip));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &v6_local));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &intranet));
+        assert!(!is_allowed_media_redirect(&[zalo_orig.clone()], &weird_port));
+
+        // Nguồn đối tác thứ ba (`giphy`) tuyệt đối không được nhảy ra ngoài `photo_host_allowed`.
+        assert!(!is_allowed_media_redirect(&[giphy_orig.clone()], &evil));
+        assert!(!is_allowed_media_redirect(&[], &evil));
+
+        // Ngân sách tối đa 5 hop.
+        let five = vec![zalo_orig.clone(); 5];
+        assert!(is_allowed_media_redirect(&five[..4], &ok));
+        assert!(!is_allowed_media_redirect(&five, &ok), "quá 5 hop phải chặn");
+
+        // Client dựng được và chính sách không panic khi truy cập.
+        assert!(media_http_client().is_ok());
+        let _policy = safe_media_redirect_policy();
     }
 }

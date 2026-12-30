@@ -36,6 +36,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zalo-core = { path = "crates/zalo-core" }
 zalo-app = { path = "crates/zalo-app" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+zune-jpeg = "0.5"
+zune-core = "0.5"
+fast_image_resize = "6"
 futures-lite = "2"
 arboard = "3"
 open = "5"
@@ -174,6 +177,10 @@ opt-level = 3
 [profile.dev.package.png]
 opt-level = 3
 [profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.fast_image_resize]
 opt-level = 3
 [profile.dev.package.tract-linalg]
 opt-level = 3

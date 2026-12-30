@@ -58,6 +58,8 @@ pub struct AppCore {
     pub group: Arc<crate::group_engine::GroupManager>,
 
     client: Arc<Mutex<Option<HttpClient>>>,
+    /// HTTP client làn ảnh riêng (#268): pool lớn theo host, reset cùng `client`.
+    media_client: Arc<Mutex<Option<HttpClient>>>,
     poll_cancel: Arc<AtomicBool>,
     qr_generation: Arc<AtomicU64>,
     /// Thế hệ phiên đăng nhập tăng đơn điệu mỗi lần login / logout / đổi tài khoản.
@@ -138,6 +140,7 @@ impl AppCore {
             call: Arc::new(crate::call_engine::CallManager::default()),
             group: Arc::new(crate::group_engine::GroupManager::default()),
             client: Arc::new(Mutex::new(None)),
+            media_client: Arc::new(Mutex::new(None)),
             poll_cancel: Arc::new(AtomicBool::new(false)),
             qr_generation: Arc::new(AtomicU64::new(0)),
             session_gen: Arc::new(AtomicU64::new(1)),
@@ -305,8 +308,12 @@ impl AppCore {
             m.clear();
         }
         crate::live::clear_seen_reaction_actions();
+        crate::media::clear_legacy_png_compact_tried();
         self.board_migrated.store(false, Ordering::SeqCst);
         if let Ok(mut cl) = self.client.lock() {
+            *cl = None;
+        }
+        if let Ok(mut cl) = self.media_client.lock() {
             *cl = None;
         }
         zalo_core::webqr::clear_cookies();
@@ -416,8 +423,10 @@ impl AppCore {
         if let Ok(mut st) = Self::lock(&self.live_state) {
             st.next_gen += 1;
             st.running_gen = None;
+            // Cùng thứ tự khoá như set_ws_out_for_live: listener mới không
+            // được gắn channel rồi bị stop_live cũ xoá mất.
+            self.clear_ws_out();
         }
-        self.clear_ws_out();
     }
 
     /// Task listener kết thúc; chỉ nhả `running_gen` nếu vẫn đúng thế hệ đang chạy.
@@ -459,7 +468,8 @@ impl AppCore {
         }
     }
 
-    /// Gắn kênh WS của connection hiện tại (session_loop gọi khi bắt đầu).
+    /// Gắn kênh WS test giả không cần chạy listener thật.
+    #[cfg(test)]
     pub(crate) fn set_ws_out(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>,
@@ -469,8 +479,37 @@ impl AppCore {
         }
     }
 
+    /// Gắn kênh chỉ khi listener vẫn thuộc thế hệ đang chạy. Không để
+    /// handshake cũ trả về sau logout ghi đè kênh của tài khoản mới.
+    pub(crate) fn set_ws_out_for_live(
+        &self,
+        generation: u64,
+        tx: tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>,
+    ) -> bool {
+        let Ok(st) = Self::lock(&self.live_state) else {
+            return false;
+        };
+        if st.running_gen != Some(generation) {
+            return false;
+        }
+        let Ok(mut slot) = Self::lock(&self.ws_out) else {
+            return false;
+        };
+        *slot = Some(tx);
+        true
+    }
+
+    /// Chỉ dọn kênh của listener hiện tại, kể cả khi listener cũ vừa thoát.
+    pub(crate) fn clear_ws_out_for_live(&self, generation: u64) {
+        if let Ok(st) = Self::lock(&self.live_state) {
+            if st.running_gen == Some(generation) {
+                self.clear_ws_out();
+            }
+        }
+    }
+
     /// Bỏ kênh khi connection đóng; lệnh sau đó trả `sent:false` thay vì treo.
-    pub(crate) fn clear_ws_out(&self) {
+    fn clear_ws_out(&self) {
         if let Ok(mut slot) = Self::lock(&self.ws_out) {
             *slot = None;
         }
@@ -671,6 +710,15 @@ impl AppCore {
             *client = Some(zalo_core::qr::http_client().map_err(|e| e.to_string())?);
         }
         Ok(client.clone().expect("HTTP client vừa khởi tạo"))
+    }
+
+    /// HTTP client làn ảnh riêng (#268): pool/tải ảnh tách khỏi client API dùng chung.
+    pub(crate) fn media_http_client(&self) -> Result<HttpClient, String> {
+        let mut client = Self::lock(&self.media_client)?;
+        if client.is_none() {
+            *client = Some(zalo_core::qr::media_http_client().map_err(|e| e.to_string())?);
+        }
+        Ok(client.clone().expect("HTTP client ảnh vừa khởi tạo"))
     }
 
     pub(crate) fn session_parts(&self) -> Result<SessionParts, String> {
