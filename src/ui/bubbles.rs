@@ -1481,8 +1481,12 @@ fn chat_pane_width(store: &Entity<AppStore>, window: &Window, cx: &App) -> f32 {
     } else {
         320.0
     };
-    let info_w = if s.show_info && s.rail_tab != 1 && s.active.is_some() && vw >= 1160.0 {
-        300.0
+    let info_w = if s.show_info
+        && s.rail_tab != 1
+        && s.active.is_some()
+        && vw >= super::OVERLAY_INFO_BP as f32
+    {
+        super::info::effective_info_panel_width(vw, s.info_panel_preferred_width)
     } else {
         0.0
     };
@@ -3260,6 +3264,7 @@ fn render_bubble_body(
                 bubble_max_w,
                 pal,
                 font_px,
+                window,
                 cx,
             );
         }
@@ -3281,6 +3286,7 @@ fn render_bubble_body(
                     pal,
                     lang,
                     font_px,
+                    f32::from(px(1.0)) * window.scale_factor(),
                     cx,
                 );
             }
@@ -3697,6 +3703,68 @@ fn compute_media_box(
     (sw.clamp(min_w, max_w).round(), sh.clamp(100.0, max_h).round())
 }
 
+/// Ảnh tĩnh lẻ dùng Cover. Hai cạnh preview sau decode phải đủ pixel cho
+/// khung thực tế (kể cả chiều bị giới hạn bởi min-height/width), không chỉ
+/// so chiều ngang. Chừa 1px cho sai số làm tròn của layout/DPI.
+fn still_preview_covers_box(
+    dims: (u32, u32),
+    has_caption: bool,
+    max_bubble_w: f32,
+    physical_scale: f32,
+) -> bool {
+    if dims.0 == 0 || dims.1 == 0 || !physical_scale.is_finite() || physical_scale <= 0.0 {
+        return false;
+    }
+    let (w, h) = compute_media_box(Some(dims), 0, has_caption, max_bubble_w);
+    f64::from(dims.0) >= (f64::from(w) * f64::from(physical_scale)).ceil() + 1.0
+        && f64::from(dims.1) >= (f64::from(h) * f64::from(physical_scale)).ceil() + 1.0
+}
+
+/// Chỉ hạ tier khi metadata đủ rõ và kích thước decode ước tính vẫn đủ nét
+/// ở zoom UI × DPI hiện tại. Hai tier ổn định, không tạo key cho mỗi lần resize.
+fn still_photo_preview_width(
+    raw_dims: Option<(u32, u32)>,
+    has_caption: bool,
+    max_bubble_w: f32,
+    physical_scale: f32,
+) -> u32 {
+    let Some((w, h)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) else {
+        return 960;
+    };
+    let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+    // Khớp giới hạn cả hai chiều trong decode_bytes_to_render_image_sized_inner.
+    let max_h = compact * 3;
+    if w <= compact && h <= max_h {
+        return 960; // Không tiết kiệm pixel, giữ cache key cũ.
+    }
+    let resize = (f64::from(compact) / f64::from(w))
+        .min(f64::from(max_h) / f64::from(h))
+        .min(1.0);
+    let projected = (
+        (f64::from(w) * resize).floor().max(1.0) as u32,
+        (f64::from(h) * resize).floor().max(1.0) as u32,
+    );
+    if still_preview_covers_box(projected, has_caption, max_bubble_w, physical_scale) {
+        compact
+    } else {
+        960
+    }
+}
+
+/// Metadata có thể khác ảnh thật. Nếu preview chạm giới hạn resize nhưng
+/// không phủ đủ khung dựa trên kích thước thật, nâng lại tier 960px.
+/// Ảnh gốc vốn nhỏ hơn cả hai giới hạn không cần decode lần nữa.
+fn compact_preview_needs_larger(
+    dims: (u32, u32),
+    has_caption: bool,
+    max_bubble_w: f32,
+    physical_scale: f32,
+) -> bool {
+    let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+    (dims.0 >= compact || dims.1 >= compact * 3)
+        && !still_preview_covers_box(dims, has_caption, max_bubble_w, physical_scale)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_media_bubble(
     store: &Entity<AppStore>,
@@ -3709,6 +3777,7 @@ fn render_media_bubble(
     pal: Palette,
     lang: Lang,
     font_px: f32,
+    physical_scale: f32,
     cx: &mut App,
 ) -> AnyElement {
     let ms = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
@@ -3742,10 +3811,53 @@ fn render_media_bubble(
             .unwrap_or(0)
     };
     let has_caption = !caption.trim().is_empty() && !is_placeholder_text(caption);
-    let width_hint = if is_video { 480 } else { 960 };
-    let loaded_img =
-        crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
     let raw_dims = m::media_dims(&msg.raw);
+    let compact_eligible = !is_video
+        && !is_gif
+        && !is_doodle
+        && rot % 360 == 0
+        && !thumb_url.starts_with("data:");
+    let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+    let width_hint = if is_video {
+        480
+    } else if compact_eligible {
+        still_photo_preview_width(raw_dims, has_caption, bubble_max_w, physical_scale)
+    } else {
+        960
+    };
+    let loaded_img = if width_hint == compact {
+        if let Some(preview) = crate::app::media_cache::get_cached(&thumb_url, compact, rot) {
+            let sz = preview.size(0);
+            if preview.frame_count() == 1
+                && compact_preview_needs_larger(
+                    (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32),
+                    has_caption,
+                    bubble_max_w,
+                    physical_scale,
+                )
+            {
+                // Metadata sai: giữ preview đang hiện đến khi bản 960px sẵn sàng.
+                crate::ui::common::request_image_for_store(store, &thumb_url, 960, rot, cx)
+                    .or(Some(preview))
+            } else {
+                Some(preview)
+            }
+        } else {
+            // Nếu tier lớn còn nóng (vd vừa giảm DPI/zoom, hoặc metadata sai),
+            // dùng ngay, không giải mã thêm bản nhỏ chỉ để thay một cache hit.
+            crate::app::media_cache::get_cached(&thumb_url, 960, rot).or_else(|| {
+                crate::ui::common::request_image_for_store(store, &thumb_url, compact, rot, cx)
+            })
+        }
+    } else {
+        let loaded = crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
+        if compact_eligible && loaded.is_none() {
+            // Tier 960 vẫn được yêu cầu; giữ ảnh cũ đến khi bản đủ nét sẵn sàng.
+            crate::app::media_cache::get_cached(&thumb_url, compact, rot)
+        } else {
+            loaded
+        }
+    };
     let natural_dims = loaded_img
         .as_ref()
         .map(|im| {
@@ -3769,6 +3881,11 @@ fn render_media_bubble(
     let r_top = px(13.0);
     let r_bot = if has_caption { px(0.0) } else { px(13.0) };
 
+    // HIGH-10: video hết hạn (chưa tải được ảnh + CDN đã đánh dấu hết hạn)
+    // không vẽ nút Play tròn đục che icon đồng hồ/nhãn "Video đã hết hạn".
+    let is_expired_media = loaded_img.is_none()
+        && (crate::app::media_cache::is_expired(&thumb_url)
+            || crate::app::media_cache::is_expired(&full_url));
     let img_body: AnyElement = if let Some(arc_img) = loaded_img {
         if is_gif && !is_video && arc_img.frame_count() > 1 {
             chat_gif::ChatGif {
@@ -3814,6 +3931,36 @@ fn render_media_bubble(
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
         }
+    } else if crate::app::media_cache::is_expired(&thumb_url)
+        || crate::app::media_cache::is_expired(&full_url)
+    {
+        div()
+            .w(px(w))
+            .h(px(h))
+            .rounded_tl(r_top)
+            .rounded_tr(r_top)
+            .rounded_bl(r_bot)
+            .rounded_br(r_bot)
+            .bg(if is_doodle { hex(0xf8fafc) } else { pal.surface2 })
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .child(icon(IconKind::Clock, 22.0, pal.muted))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .text_center()
+                    .child(if is_video {
+                        t(lang, "Video đã hết hạn", "Video expired")
+                    } else {
+                        t(lang, "Ảnh đã hết hạn", "Photo expired")
+                    }),
+            )
+            .into_any_element()
     } else {
         div()
             .w(px(w))
@@ -3849,8 +3996,10 @@ fn render_media_bubble(
         .child(img_body);
 
     if is_video {
-        stage = stage
-            .child(
+        // HIGH-10: chỉ vẽ lớp tối + nút Play tròn khi video chưa hết hạn;
+        // thẻ "VIDEO" góc trái vẫn giữ để nhận diện loại media.
+        if !is_expired_media {
+            stage = stage.child(
                 div()
                     .absolute()
                     .top_0()
@@ -3879,7 +4028,9 @@ fn render_media_bubble(
                             .justify_center()
                             .child(icon(IconKind::Play, 20.0, hex(0xffffff))),
                     ),
-            )
+            );
+        }
+        stage = stage
             .child(
                 div()
                     .absolute()
@@ -4021,6 +4172,7 @@ fn render_photo_album(
     bubble_max_w: f32,
     pal: Palette,
     font_px: f32,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let total_w: f32 = 368.0f32.min(bubble_max_w).max(200.0);
@@ -4041,6 +4193,7 @@ fn render_photo_album(
 
     let mut album_caption = String::new();
     let mut album_mentions: Vec<api::MentionSpan> = Vec::new();
+    let lang = store.read(cx).lang();
     let mut cursor = 0usize;
     for (row_idx, (row_cols, row_h)) in row_plan.into_iter().enumerate() {
         if cursor >= count || row_cols == 0 {
@@ -4113,8 +4266,18 @@ fn render_photo_album(
             } else {
                 px(0.0)
             };
+            // px() đã tính zoom UI; scale_factor đổi sang pixel vật lý.
+            // Chỉ giữ vùng ảnh hiện trong ô album (không giữ pixel bị clip ngoài ô).
+            // Lightbox vẫn dùng URL ảnh gốc.
+            let thumb_size = crate::app::media_cache::AlbumThumbSize::for_tile(
+                f32::from(px(tile_w)) * window.scale_factor(),
+                f32::from(px(row_h)) * window.scale_factor(),
+                count,
+            );
+            let is_expired_tile = crate::app::media_cache::is_expired(&thumb)
+                || crate::app::media_cache::is_expired(&full);
             let tile_img: AnyElement = if let Some(arc_img) =
-                crate::ui::common::request_image_for_store(store, &thumb, 480, rot, cx)
+                crate::ui::common::request_album_thumb_for_store(store, &thumb, thumb_size, rot, cx)
             {
                 img(ImageSource::Render(arc_img))
                     .w(px(tile_w))
@@ -4122,6 +4285,30 @@ fn render_photo_album(
                     .rounded_tl(r_tl)
                     .rounded_tr(r_tr)
                     .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else if crate::app::media_cache::is_expired(&thumb)
+                || crate::app::media_cache::is_expired(&full)
+            {
+                div()
+                    .w(px(tile_w))
+                    .h(px(row_h))
+                    .rounded_tl(r_tl)
+                    .rounded_tr(r_tr)
+                    .bg(pal.surface2)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .child(icon(IconKind::Clock, 18.0, pal.muted))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(pal.muted)
+                            .text_center()
+                            .child(t(lang, "Đã hết hạn", "Expired")),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -4160,7 +4347,7 @@ fn render_photo_album(
                 })
                 .child(tile_img);
 
-            if is_video {
+            if is_video && !is_expired_tile {
                 tile = tile.child(
                     div()
                         .absolute()
@@ -6085,9 +6272,8 @@ fn render_poll_bubble(
         } else {
             0.0
         };
-        let st_vote = store.clone();
-        let cur_snapshot = cur.clone();
-        let can_vote = !cur.closed && cur.poll_id > 0;
+        let st_opt = store.clone();
+        let modal_for_opt = modal_for_card.clone();
 
         let mut voters_row = div().flex().items_center().pl(px(5.0));
         if !cur.is_anonymous && !opt.voters.is_empty() {
@@ -6129,32 +6315,12 @@ fn render_poll_bubble(
                 .bg(pal.surface2)
                 .border_1()
                 .border_color(if voted { pal.accent2 } else { pal.border })
-                .when(can_vote, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.border_color(pal.accent2))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let mut ids: Vec<i64> = cur_snapshot
-                                .options
-                                .iter()
-                                .filter(|o| o.voted)
-                                .map(|o| o.id)
-                                .collect();
-                            if cur_snapshot.allow_multi {
-                                if let Some(pos) = ids.iter().position(|x| *x == oid) {
-                                    ids.remove(pos);
-                                } else {
-                                    ids.push(oid);
-                                }
-                            } else {
-                                ids.clear();
-                                if !voted {
-                                    ids.push(oid);
-                                }
-                            }
-                            social_actions::poll_vote_now(st_vote.clone(), pid, ids, cx);
-                        })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(pal.accent2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    social_actions::open_poll_detail(st_opt.clone(), modal_for_opt.clone(), cx);
                 })
                 .child(
                     div()
@@ -6225,8 +6391,6 @@ fn render_poll_bubble(
         format!("{total} lượt bình chọn")
     };
 
-    let has_voted = cur.options.iter().any(|o| o.voted);
-
     div()
         .id(ElementId::Name(SharedString::from(format!("poll-card-{pid}-{}", msg.ts))))
         .w(px(330.0f32.min(bubble_max_w)))
@@ -6291,10 +6455,10 @@ fn render_poll_bubble(
                                 cx,
                             );
                         })
-                        .child(if has_voted && !cur.closed {
-                            t(lang, "Đổi lựa chọn", "Change vote")
+                        .child(if cur.closed {
+                            t(lang, "Xem kết quả", "View results")
                         } else {
-                            t(lang, "Xem chi tiết", "View details")
+                            t(lang, "Xem & bình chọn", "View & vote")
                         }),
                 ),
         )
@@ -8200,6 +8364,107 @@ fn render_mention_rich_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_preview_decoded_pixels_cover_selected_box_across_zoom_dpi() {
+        use image::ImageEncoder as _;
+        let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+        for dims in [
+            (1080, 2400),
+            (1920, 1080),
+            (1600, 1600),
+            (400, 6000),
+            (6000, 400),
+        ] {
+            let image =
+                image::RgbaImage::from_pixel(dims.0, dims.1, image::Rgba([30, 80, 170, 255]));
+            let mut raw = Vec::new();
+            image::codecs::png::PngEncoder::new_with_quality(
+                &mut raw,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::NoFilter,
+            )
+            .write_image(&image, dims.0, dims.1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+            let small =
+                crate::app::media_cache::decode_bytes_to_render_image_sized(&raw, compact, 0)
+                    .expect("compact decode");
+            let old = crate::app::media_cache::decode_bytes_to_render_image_sized(&raw, 960, 0)
+                .expect("legacy decode");
+            let sm = small.size(0);
+            let lg = old.size(0);
+            let sm_dims = (sm.width.0 as u32, sm.height.0 as u32);
+            let lg_dims = (lg.width.0 as u32, lg.height.0 as u32);
+            for width in [180.0, 240.0, 380.0] {
+                for scale in [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+                    for caption in [false, true] {
+                        if still_photo_preview_width(Some(dims), caption, width, scale) == compact {
+                            assert!(
+                                still_preview_covers_box(sm_dims, caption, width, scale),
+                                "insufficient pixels {dims:?} {sm_dims:?} {width} {scale}",
+                            );
+                            let (sw, sh) = compute_media_box(Some(sm_dims), 0, caption, width);
+                            let (lw, lh) = compute_media_box(Some(lg_dims), 0, caption, width);
+                            assert!((sw - lw).abs() <= 1.0 && (sh - lh).abs() <= 1.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Metadata dọc sai thành nguồn ngang tại DPI cao: tier nhỏ không đủ
+        // nét nên nâng về 960. Ảnh thực sự nhỏ hơn các giới hạn không decode lại.
+        assert!(compact_preview_needs_larger((512, 288), false, 380.0, 2.0));
+        assert!(!compact_preview_needs_larger((320, 200), false, 380.0, 2.0));
+        assert!(!compact_preview_needs_larger(
+            (512, 1138),
+            false,
+            380.0,
+            2.0
+        ));
+    }
+
+    #[test]
+    fn still_photo_preview_policy_uses_compact_only_when_physical_box_is_covered() {
+        assert_eq!(
+            still_photo_preview_width(Some((1080, 2400)), false, 380.0, 1.0),
+            512
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1080, 2400)), false, 380.0, 2.0),
+            512
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1920, 1080)), false, 380.0, 1.25),
+            512
+        );
+        // Giữ kích thước cũ nếu DPI/zoom lớn, metadata thiếu hoặc ảnh quá hẹp/rộng.
+        assert_eq!(
+            still_photo_preview_width(Some((1920, 1080)), false, 380.0, 2.0),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1080, 2400)), false, 380.0, 2.5),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((400, 6000)), false, 380.0, 1.0),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((6000, 400)), false, 380.0, 1.0),
+            960
+        );
+        assert_eq!(still_photo_preview_width(None, false, 380.0, 1.0), 960);
+        assert_eq!(
+            still_photo_preview_width(Some((320, 240)), false, 380.0, 1.0),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1920, 1080)), false, 380.0, f32::NAN),
+            960
+        );
+    }
 
     #[test]
     fn file_ext_label_uses_path_only_never_host() {

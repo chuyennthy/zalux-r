@@ -683,11 +683,50 @@ pub fn request_image_for_store(
     if let Some(hit) = media_cache::get_cached(src, width_hint, rot) {
         return Some(hit);
     }
+    if media_cache::is_expired(src) {
+        return None;
+    }
     if media_cache::is_in_fail_backoff(src, width_hint, rot, false) {
         return None;
     }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_image(src.to_string(), width_hint, rot, move |key| {
+        let _ = tx.send(key);
+    }) {
+        return Some(hit);
+    }
+    let store_c = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(key) = rx.await {
+            schedule_media_notify(&store_c, key, cx);
+        }
+    })
+    .detach();
+    None
+}
+
+pub(crate) fn request_album_thumb_for_store(
+    store: &Entity<AppStore>,
+    src: &str,
+    size: media_cache::AlbumThumbSize,
+    rot: u32,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    if let Some(hit) = media_cache::get_cached_album_thumbnail(src, size, rot) {
+        return Some(hit);
+    }
+    if media_cache::is_expired(src) {
+        return None;
+    }
+    if media_cache::is_album_thumb_in_fail_backoff(src, size, rot) {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    if let Some(hit) = media_cache::request_album_thumbnail(src.to_string(), size, rot, move |key| {
         let _ = tx.send(key);
     }) {
         return Some(hit);
@@ -1235,7 +1274,19 @@ pub fn render_async_img(
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .child(icon(IconKind::Image, ico_sz, pal.faint))
+            .child(icon(
+                if media_cache::is_expired(src) {
+                    IconKind::Clock
+                } else {
+                    IconKind::Image
+                },
+                ico_sz,
+                if media_cache::is_expired(src) {
+                    pal.muted
+                } else {
+                    pal.faint
+                },
+            ))
             .into_any_element()
     }
 }

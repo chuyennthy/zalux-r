@@ -11,7 +11,8 @@
 //!   - Video hiển thị poster + nút "Mở video bằng trình phát hệ thống" (`open_or_download_file`)
 //!     và nút mở trình duyệt (`open_external`).
 //! - Mũi tên Trước / Sau ở hai bên + dải filmstrip thumbnail cửa sổ trượt bên dưới.
-//! - Phím tắt đầy đủ: `Escape`, `Left`, `Right`, `+`/`=`, `-`/`_`, `0`, `r`.
+//! - Phím tắt đầy đủ: `Escape`, `Left`, `Right`, `+`/`=`, `-`/`_`, `0`, `r`,
+//!   toàn màn hình bằng `F11` (macOS: `Ctrl+Cmd+F`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,6 +55,11 @@ const ZOOM_MAX: f64 = 3.0;
 const WHEEL_FACTOR: f64 = 1.15;
 const BUTTON_FACTOR: f64 = 1.25;
 const FILMSTRIP_WINDOW: usize = 15;
+const SLIDE_LOADING_DELAY_MS: u64 = 140;
+
+pub(crate) fn should_show_loading_indicator(elapsed_ms: u64) -> bool {
+    elapsed_ms >= SLIDE_LOADING_DELAY_MS
+}
 
 /// Tính lát cắt cửa sổ trượt `[start..end)` tối đa `window` mục căn giữa quanh `index`.
 pub(crate) fn filmstrip_window(total: usize, index: usize, window: usize) -> (usize, usize) {
@@ -93,6 +99,9 @@ fn request_lb_image(
     if let Some(hit) = media_cache::get_cached(clean, width_hint, rot) {
         return Some(hit);
     }
+    if media_cache::is_expired(clean) {
+        return None;
+    }
     if media_cache::is_in_fail_backoff(clean, width_hint, rot, false) {
         return None;
     }
@@ -100,6 +109,59 @@ fn request_lb_image(
     if let Some(hit) = media_cache::request_image(clean.to_string(), width_hint, rot, move |key| {
         let _ = tx.send(key);
     }) {
+        return Some(hit);
+    }
+    let weak = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(key) = rx.await {
+            let _ = weak.update(cx, |s, cx| {
+                s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
+                cx.emit(AppEvent::MediaCacheUpdated(key));
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+    None
+}
+
+/// Prefetch cho slide kề / filmstrip hover: HD (`width_hint == 0`) đi qua
+/// `request_image_prefetch` để tự huỷ theo `slide_gen`; thumbnail đi đường thường.
+fn request_lb_prefetch(
+    store: &Entity<AppStore>,
+    src: &str,
+    width_hint: u32,
+    rot: u32,
+    slide_gen: u64,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    if width_hint != 0 {
+        return request_lb_image(store, src, width_hint, rot, cx);
+    }
+    let clean = src.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(hit) = media_cache::get_cached(clean, width_hint, rot) {
+        return Some(hit);
+    }
+    if media_cache::is_expired(clean) {
+        return None;
+    }
+    if media_cache::is_in_fail_backoff(clean, width_hint, rot, false) {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let req = media_cache::request_image_prefetch(
+        clean.to_string(),
+        width_hint,
+        rot,
+        slide_gen,
+        move |key| {
+            let _ = tx.send(key);
+        },
+    );
+    if let Some(hit) = req {
         return Some(hit);
     }
     let weak = store.downgrade();
@@ -129,11 +191,16 @@ pub struct LightboxView {
     drag_moved: bool,
     backdrop_down_pos: Option<(f64, f64)>,
     last_slide_key: String,
+    slide_changed_at: std::time::Instant,
+    slide_loading_seq: u64,
     was_open: bool,
     video_player: VideoPlayer,
     video_url: String,
     video_tick_running: bool,
     video_fullscreen: bool,
+    /// Trạng thái fullscreen của cửa sổ ở lần render trước — phát hiện người
+    /// dùng thoát fullscreen bằng OS/WM để xoá `video_fullscreen` kẹt (HIGH-03/Q3).
+    last_window_fullscreen: bool,
     cached_matched_msg_idx: Option<(String, Option<usize>)>,
     /// Ô nhập trả lời nhanh ngay trong lightbox (dùng chung luồng quote/gửi với khung chat).
     /// Composer thật dùng chung với khung chat chính (quote bar + ô nhập + nút gửi giống 100%).
@@ -218,6 +285,7 @@ impl LightboxView {
                 this.drag_moved = false;
                 this.backdrop_down_pos = None;
                 this.last_slide_key.clear();
+                this.slide_loading_seq = this.slide_loading_seq.wrapping_add(1);
                 this.cached_matched_msg_idx = None;
                 this.reply_open = false;
                 this.reply_target = None;
@@ -270,21 +338,7 @@ impl LightboxView {
                         let tid = it.thread_id.clone();
                         let mid = it.msg_id.clone();
                         let cid = it.cli_id.clone();
-                        let mut sig = String::new();
-                        if let Some(th) = s.threads.iter().find(|t| t.id == tid) {
-                            sig.push_str(&format!("t:{}:{}:{};", th.last_ts, th.last, th.unread));
-                        }
-                        if s.active.as_deref() == Some(tid.as_str()) {
-                            if let Some(last) = s.messages.last() {
-                                sig.push_str(&format!(
-                                    "m:{}:{}:{}:{};",
-                                    s.messages.len(),
-                                    last.id,
-                                    last.cli_id,
-                                    last.ts
-                                ));
-                            }
-                        }
+                        let sig = compute_related_sig(&s, &tid);
                         Some((tid, mid, cid, sig))
                     } else {
                         None
@@ -296,37 +350,47 @@ impl LightboxView {
                         && this.related_sig != sig
                     {
                         this.related_sig = sig;
-                        this.related_refresh_seq = this.related_refresh_seq.wrapping_add(1);
-                        let seq = this.related_refresh_seq;
-                        let slide_key_now = this.last_slide_key.clone();
-                        cx.spawn(async move |weak, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(220))
-                                .await;
-                            let still_same = weak
-                                .update(cx, |this, _cx| {
-                                    this.related_refresh_seq == seq
-                                        && this.last_slide_key == slide_key_now
-                                })
-                                .unwrap_or(false);
-                            if !still_same {
-                                return;
-                            }
-                            let rows = spawn_bg(async move {
-                                api::related_replies(&tid, &mid, &cid)
-                            })
-                            .await
-                            .unwrap_or_default();
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.related_refresh_seq == seq
-                                    && this.last_slide_key == slide_key_now
-                                {
-                                    this.related = rows;
-                                    cx.notify();
+                        // Slide chưa qua bước nạp ban đầu (`fetch_related`): chỉ ghi
+                        // nhận `related_sig`, không bắn truy vấn song song lần 2 ngay
+                        // lúc vừa chuyển slide.
+                        if this.related_for == this.last_slide_key {
+                            this.related_refresh_seq =
+                                this.related_refresh_seq.wrapping_add(1);
+                            let seq = this.related_refresh_seq;
+                            let slide_key_now = this.last_slide_key.clone();
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(220))
+                                    .await;
+                                let still_same = weak
+                                    .update(cx, |this, _cx| {
+                                        this.related_refresh_seq == seq
+                                            && this.last_slide_key == slide_key_now
+                                    })
+                                    .unwrap_or(false);
+                                if !still_same {
+                                    return;
                                 }
-                            });
-                        })
-                        .detach();
+                                let rows = crate::app::tokio_rt()
+                                    .spawn_blocking(move || {
+                                        api::related_replies(&tid, &mid, &cid)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.related_refresh_seq == seq
+                                        && this.last_slide_key == slide_key_now
+                                    {
+                                        this.related = rows;
+                                        // MED-06: hoàn tất refresh phải xoá cờ
+                                        // spinner, nếu không kẹt "Đang tải…" vĩnh viễn.
+                                        this.related_loading = false;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                     }
                 }
             }
@@ -421,11 +485,14 @@ impl LightboxView {
             drag_moved: false,
             backdrop_down_pos: None,
             last_slide_key: String::new(),
+            slide_changed_at: std::time::Instant::now(),
+            slide_loading_seq: 0,
             was_open: false,
             video_player: VideoPlayer::new(),
             video_url: String::new(),
             video_tick_running: false,
             video_fullscreen: false,
+            last_window_fullscreen: window.is_fullscreen(),
             cached_matched_msg_idx: None,
             composer: None,
             picker: None,
@@ -470,6 +537,23 @@ impl LightboxView {
         self.video_player.stop();
         self.video_url.clear();
         self.video_fullscreen = false;
+    }
+
+    /// Chuyển đổi fullscreen thống nhất cho Lightbox (phím F/F11/`Ctrl+Cmd+F`,
+    /// nút thanh công cụ & nút fullscreen của video): đồng bộ cả
+    /// `video_fullscreen` lẫn cửa sổ OS để không bao giờ lệch trạng thái.
+    fn toggle_fullscreen_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.video_url.is_empty() {
+            let next = !is_lightbox_fullscreen(window.is_fullscreen(), self.video_fullscreen);
+            self.video_fullscreen = next;
+            if window.is_fullscreen() != next {
+                window.toggle_fullscreen();
+            }
+        } else {
+            self.video_fullscreen = false;
+            window.toggle_fullscreen();
+        }
+        cx.notify();
     }
 
     fn start_video_for_url(&mut self, url: String, cx: &mut Context<Self>) {
@@ -598,13 +682,33 @@ impl LightboxView {
         }
         self.related_for = key.clone();
         self.related_loading = true;
+        // MED-06: khởi tạo chữ ký ngay lúc nạp lần đầu để đợt `MediaCacheUpdated`
+        // đầu tiên (ảnh HD xong) không bắn truy vấn SQLite thứ hai.
+        self.related_sig = compute_related_sig(self.store.read(cx), &tid);
         self.related.clear();
         // Dùng chung sequence với refresh realtime: kết quả cũ hơn không được
         // ghi đè danh sách mới hơn khi hai lần nạp về lệch thứ tự.
         self.related_refresh_seq = self.related_refresh_seq.wrapping_add(1);
         let seq = self.related_refresh_seq;
         cx.spawn(async move |this, cx| {
-            let rows = spawn_bg(async move { api::related_replies(&tid, &msg_id, &cli_id) })
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let still_same = this
+                .update(cx, |this, _cx| {
+                    this.related_refresh_seq == seq && this.last_slide_key == key
+                })
+                .unwrap_or(false);
+            if !still_same {
+                let _ = this.update(cx, |this, _cx| {
+                    if this.last_slide_key == key {
+                        this.related_loading = false;
+                    }
+                });
+                return;
+            }
+            let rows = crate::app::tokio_rt()
+                .spawn_blocking(move || api::related_replies(&tid, &msg_id, &cli_id))
                 .await
                 .unwrap_or_default();
             this.update(cx, |this, cx| {
@@ -630,6 +734,7 @@ impl LightboxView {
         self.pan_drag = None;
         self.was_open = false;
         self.last_slide_key.clear();
+        self.slide_loading_seq = self.slide_loading_seq.wrapping_add(1);
         self.cached_matched_msg_idx = None;
         self.reply_open = false;
         self.reply_target = None;
@@ -804,7 +909,7 @@ impl LightboxView {
         chat_actions::media_rot_store(self.store.clone(), &url, next_rot, cx);
     }
 
-    fn prefetch_neighbors(&self, cx: &mut App) {
+    fn prefetch_neighbors(&self, slide_gen: u64, cx: &mut App) {
         let mut jobs: Vec<(String, u32, u32)> = Vec::with_capacity(4);
         {
             let s = self.store.read(cx);
@@ -814,14 +919,23 @@ impl LightboxView {
             let len = state.items.len();
             let cur_i = state.index;
 
-            // Nạp trước tối đa 1 ảnh kế tiếp ở độ phân giải gốc (`width = 0`) trùng đúng khoá `#orig`
-            // với stage chính để lật trang hiển thị sắc nét tức thì.
-            if let Some(next_it) = state.items.get(cur_i.saturating_add(1)) {
-                if !next_it.video && !next_it.url.is_empty() {
-                    let rot = m::rot_get(&s.media_rot, &next_it.url);
-                    jobs.push((next_it.url.clone(), 0, rot));
-                } else if next_it.video && !next_it.thumb.is_empty() {
-                    jobs.push((next_it.thumb.clone(), 640, 0));
+            // Nạp trước cả ảnh kế tiếp lẫn ảnh liền trước ở độ phân giải gốc
+            // (`width = 0`) trùng đúng khoá `#orig` với stage chính để lật
+            // qua/lại đều hiển thị sắc nét tức thì.
+            for neighbor_i in [
+                cur_i.checked_add(1),
+                cur_i.checked_sub(1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(next_it) = state.items.get(neighbor_i) {
+                    if !next_it.video && !next_it.url.is_empty() {
+                        let rot = m::rot_get(&s.media_rot, &next_it.url);
+                        jobs.push((next_it.url.clone(), 0, rot));
+                    } else if next_it.video && !next_it.thumb.is_empty() {
+                        jobs.push((next_it.thumb.clone(), 640, 0));
+                    }
                 }
             }
             let (ws, we) = filmstrip_window(len, cur_i, FILMSTRIP_WINDOW);
@@ -847,7 +961,7 @@ impl LightboxView {
             }
         }
         for (src, w, rot) in jobs {
-            let _ = request_lb_image(&self.store, &src, w, rot, cx);
+            let _ = request_lb_prefetch(&self.store, &src, w, rot, slide_gen, cx);
         }
     }
 
@@ -1047,29 +1161,13 @@ impl LightboxView {
         let key = ev.keystroke.key.as_str();
         let ch = ev.keystroke.key_char.as_deref().unwrap_or("");
         match key {
-            "escape" => {
-                cx.stop_propagation();
-                if self.ocr_popup.is_open() {
-                    // Esc đóng CHỈ popup OCR, không đóng Lightbox.
-                    self.close_ocr_popup();
-                    window.focus(&self.focus_handle, cx);
-                    cx.notify();
-                } else if self.video_fullscreen {
-                    self.video_fullscreen = false;
-                    if window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    }
-                    cx.notify();
-                } else {
-                    self.close(cx);
-                }
-            }
+            // `Escape` do `capture_key_down` trên `lb-root` xử lý trước (kể cả
+            // thoát OS fullscreen); `F11`/`Ctrl+Cmd+F` qua action
+            // `ToggleActiveWindowFullScreen` đăng ký trên `lb-root`.
             "f" | "F" => {
                 if !self.video_url.is_empty() {
                     cx.stop_propagation();
-                    self.video_fullscreen = !self.video_fullscreen;
-                    window.toggle_fullscreen();
-                    cx.notify();
+                    self.toggle_fullscreen_mode(window, cx);
                 }
             }
             "space" => {
@@ -1143,6 +1241,82 @@ impl LightboxView {
     }
 }
 
+/// Q3: nút `✕` chỉ hiện khi Lightbox toàn màn hình (cửa sổ hoặc video);
+/// ở chế độ cửa sổ thường đã có titlebar OS nên không vẽ thêm nút đóng.
+pub(crate) fn is_lightbox_fullscreen(window_fullscreen: bool, video_fullscreen: bool) -> bool {
+    window_fullscreen || video_fullscreen
+}
+
+pub(crate) fn should_show_lightbox_close_button(
+    window_fullscreen: bool,
+    video_fullscreen: bool,
+) -> bool {
+    is_lightbox_fullscreen(window_fullscreen, video_fullscreen)
+}
+
+/// Đồng bộ trạng thái fullscreen khi cửa sổ đổi trạng thái ngoài tầm kiểm
+/// soát của view (thoát bằng OS/WM): render trước fullscreen, render này
+/// không -> xoá `video_fullscreen` kẹt (HIGH-03, bảo vệ quy tắc Q3).
+pub(crate) fn sync_lightbox_fullscreen_state(
+    last_window_fullscreen: bool,
+    window_fullscreen: bool,
+    video_fullscreen: bool,
+) -> bool {
+    if last_window_fullscreen && !window_fullscreen {
+        false
+    } else {
+        video_fullscreen
+    }
+}
+
+/// Giá trị `video_fullscreen` sau một lần bấm chuyển đổi fullscreen:
+/// video -> đảo ngược trạng thái hợp nhất; ảnh -> luôn `false` (cửa sổ tự lo).
+pub(crate) fn toggled_video_fullscreen(
+    is_video_item: bool,
+    window_fullscreen: bool,
+    video_fullscreen: bool,
+) -> bool {
+    if is_video_item {
+        !is_lightbox_fullscreen(window_fullscreen, video_fullscreen)
+    } else {
+        false
+    }
+}
+
+/// Chữ ký thay đổi của hội thoại/tin nhắn cho `related_replies`: dùng chung
+/// ở observer realtime và lúc khởi tạo trong `fetch_related` (MED-06) để
+/// `MediaCacheUpdated` đầu tiên không bị hiểu nhầm là tin nhắn mới.
+fn compute_related_sig(s: &AppStore, tid: &str) -> String {
+    let mut sig = String::new();
+    if let Some(th) = s.threads.iter().find(|t| t.id == tid) {
+        sig.push_str(&format!("t:{}:{}:{};", th.last_ts, th.last, th.unread));
+    }
+    if s.active.as_deref() == Some(tid) {
+        if let Some(last) = s.messages.last() {
+            sig.push_str(&format!(
+                "m:{}:{}:{}:{};",
+                s.messages.len(),
+                last.id,
+                last.cli_id,
+                last.ts
+            ));
+        }
+    }
+    sig
+}
+
+/// Lỗi video thuộc nhóm hết hạn trên máy chủ (không có nút tải lại vô ích).
+pub(crate) fn is_expired_media_error(err: &str) -> bool {
+    // `to_lowercase()` (Unicode) để bắt cả `"VIDEO ĐÃ HẾT HẠN"` viết HOA.
+    let low = err.to_lowercase();
+    low.contains("media_expired")
+        || low.contains("hết hạn")
+        || low.contains("expired")
+        || low.contains("không còn trên máy chủ")
+        || low.contains("http 404")
+        || low.contains("http 410")
+}
+
 fn lb_tool_btn(
     id: impl Into<gpui::ElementId>,
     tooltip: &'static str,
@@ -1150,6 +1324,7 @@ fn lb_tool_btn(
     label: Option<&str>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let is_close = matches!(&kind, IconKind::Close);
     let mut btn = div()
         .id(id)
         .h(px(34.0))
@@ -1164,7 +1339,13 @@ fn lb_tool_btn(
         .justify_center()
         .gap(px(5.0))
         .cursor_pointer()
-        .hover(|s| s.bg(hexa(0xffffff, 0.20)))
+        .hover(move |s| {
+            if is_close {
+                s.bg(hex(0xd13843)).border_color(hex(0xe24751))
+            } else {
+                s.bg(hexa(0xffffff, 0.20))
+            }
+        })
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
@@ -1190,6 +1371,15 @@ impl Render for LightboxView {
         // Giải phóng ngay GPU Texture Atlas của khung hình video cũ / ảnh HD đã bị đuổi ở MỖI nhịp render
         // để giữ mức VRAM & RAM ổn định ở ~1–2 khung hình (< 10 MB) bất kể xem bao nhiêu video.
         let _ = media_cache::flush_dropped_images_in_window(window, cx);
+
+        // HIGH-03/Q3: người dùng thoát fullscreen bằng OS/WM -> xoá
+        // `video_fullscreen` kẹt để nút `✕` không bao giờ lộ ở cửa sổ thường.
+        self.video_fullscreen = sync_lightbox_fullscreen_state(
+            self.last_window_fullscreen,
+            window.is_fullscreen(),
+            self.video_fullscreen,
+        );
+        self.last_window_fullscreen = window.is_fullscreen();
 
         // Chỉ trích đúng mục hiện hành và lát cắt filmstrip (~15 mục), KHÔNG clone toàn bộ danh sách
         // 1.000–3.000 LightboxItem hay HashMap media_rot ở mỗi khung hình video 30fps!
@@ -1231,6 +1421,37 @@ impl Render for LightboxView {
         );
         if self.last_slide_key != slide_key {
             self.last_slide_key = slide_key.clone();
+            self.slide_changed_at = std::time::Instant::now();
+            self.slide_loading_seq = self.slide_loading_seq.wrapping_add(1);
+            // Huỷ sạch mọi prefetch HD cũ từ slide trước, và ảnh hiện tại luôn
+            // chiếm permit đầu tiên của LIGHTBOX_HD_SEM trước mọi prefetch.
+            let slide_gen = media_cache::bump_lightbox_slide_gen();
+            // LOW-05: không gọi `request_lb_image` ở đây — thân `render()` bên
+            // dưới gọi ngay trong cùng pass, gọi trùng chỉ tạo thêm waiter.
+            if !item.video && !item.url.is_empty() {
+                let rot_slide = m::rot_get(&self.store.read(cx).media_rot, &item.url);
+                if media_cache::get_cached(&item.url, 0, rot_slide).is_none()
+                    && !media_cache::is_expired(&item.url)
+                {
+                    let seq = self.slide_loading_seq;
+                    let slide_owned = slide_key.clone();
+                    let url_owned = item.url.clone();
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(SLIDE_LOADING_DELAY_MS + 10))
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.slide_loading_seq == seq
+                                && this.last_slide_key == slide_owned
+                                && media_cache::get_cached(&url_owned, 0, rot_slide).is_none()
+                            {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
             self.cached_matched_msg_idx = None;
             self.zoom = 1.0;
             self.pan_x = 0.0;
@@ -1264,7 +1485,21 @@ impl Render for LightboxView {
                 self.stop_video();
             }
             let _ = media_cache::flush_dropped_images_in_window(window, cx);
-            self.prefetch_neighbors(cx);
+            // Debounce prefetch 90ms: bấm chuyển ảnh liên tục nhanh thì 0 prefetch
+            // thừa được khởi chạy; dừng tay 90ms mới nạp slide kề.
+            let seq = self.slide_loading_seq;
+            let slide_owned = slide_key.clone();
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.slide_loading_seq == seq && this.last_slide_key == slide_owned {
+                        this.prefetch_neighbors(slide_gen, cx);
+                    }
+                });
+            })
+            .detach();
             if let Some(th) = self
                 .store
                 .read(cx)
@@ -1385,6 +1620,9 @@ impl Render for LightboxView {
         // Đang zoom mà ghim panel phản hồi thì vẫn giữ overlay để thao tác; bỏ ghim mới ẩn.
         let show_bottom = !zoomed || (edges & 8) != 0 || self.rail_pinned;
         let chrome_op = 1.0_f32;
+        let is_fs = is_lightbox_fullscreen(window.is_fullscreen(), self.video_fullscreen);
+        let show_close_btn =
+            should_show_lightbox_close_button(window.is_fullscreen(), self.video_fullscreen);
 
         // --- Thanh công cụ trên ---
         let mut tools = div()
@@ -1459,11 +1697,68 @@ impl Render for LightboxView {
                     },
                 ));
             }
+
+            {
+                let view_fs_btn = cx.entity().clone();
+                // LOW-05: macOS toàn màn hình bằng Ctrl+Cmd+F (không phải F11).
+                let fs_tooltip: &'static str = if cfg!(target_os = "macos") {
+                    if is_fs {
+                        t(
+                            lang,
+                            "Thu nhỏ (Ctrl+Cmd+F)",
+                            "Exit fullscreen (Ctrl+Cmd+F)",
+                        )
+                    } else {
+                        t(lang, "Toàn màn hình (Ctrl+Cmd+F)", "Fullscreen (Ctrl+Cmd+F)")
+                    }
+                } else if is_fs {
+                    t(lang, "Thu nhỏ (F11)", "Exit fullscreen (F11)")
+                } else {
+                    t(lang, "Toàn màn hình (F11)", "Fullscreen (F11)")
+                };
+                tools = tools.child(lb_tool_btn(
+                    "lb-fullscreen",
+                    fs_tooltip,
+                    if is_fs {
+                        IconKind::Minimize
+                    } else {
+                        IconKind::Maximize
+                    },
+                    None,
+                    move |window, cx| {
+                        view_fs_btn.update(cx, |this, cx| {
+                            this.toggle_fullscreen_mode(window, cx);
+                        });
+                    },
+                ));
+            }
+
+            if show_close_btn {
+                let view_close = cx.entity().clone();
+                tools = tools.child(lb_tool_btn(
+                    "lb-close",
+                    t(lang, "Đóng (Esc)", "Close (Esc)"),
+                    IconKind::Close,
+                    None,
+                    move |window, cx| {
+                        if window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        }
+                        view_close.update(cx, |this, cx| {
+                            if this.video_fullscreen {
+                                this.video_fullscreen = false;
+                            }
+                            this.close(cx);
+                        });
+                    },
+                ));
+            }
         }
 
         // Các thao tác còn lại (sao chép/lưu cloud/tải xuống/mở ngoài/trả lời) nằm ở
-        // menu chuột phải trên ảnh và dock cảm xúc. Không có nút X trong cửa sổ vì
-        // titlebar hệ điều hành đã có nút đóng; Esc và click nền vẫn đóng được.
+        // menu chuột phải trên ảnh và dock cảm xúc. Q3: không có nút X ở chế độ cửa sổ
+        // thường vì titlebar hệ điều hành đã có nút đóng; chỉ toàn màn hình mới hiện
+        // nút X (cả Ảnh lẫn Video). Hành vi click nền/Esc giữ nguyên như cũ.
 
         let counter_text = if multi {
             format!("{} / {}", index + 1, total)
@@ -1646,6 +1941,48 @@ impl Render for LightboxView {
 
             // Lớp phủ Play / Loading / Lỗi ngay giữa khung video
             if let Some(err) = snap.error.as_ref() {
+                if is_expired_media_error(err) {
+                    canvas = canvas.child(
+                        div()
+                            .absolute()
+                            .w(px(340.0))
+                            .px(px(20.0))
+                            .py(px(22.0))
+                            .rounded(px(14.0))
+                            .bg(hexa(0x080c14, 0.88))
+                            .border_1()
+                            .border_color(hexa(0xf59e0b, 0.35))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.0))
+                            .child(icon(IconKind::Clock, 32.0, hex(0xf59e0b)))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hex(0xf3f6fb))
+                                    .text_center()
+                                    .child(t(
+                                        lang,
+                                        "Video không còn trên máy chủ Zalo",
+                                        "Video is no longer on Zalo servers",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(hex(0x9aa7bc))
+                                    .text_center()
+                                    .child(t(
+                                        lang,
+                                        "Video cũ đã hết hạn lưu trữ hoặc bị xoá nên không thể phát",
+                                        "This older video has expired or been deleted and cannot be played",
+                                    )),
+                            ),
+                    );
+                } else {
                 let st_retry = self.store.clone();
                 let this_lb = cx.entity();
                 let url_retry = self.video_url.clone();
@@ -1731,6 +2068,7 @@ impl Render for LightboxView {
                                 }),
                         ),
                 );
+                }
             } else if snap.loading {
                 canvas = canvas.child(
                     div()
@@ -1967,7 +2305,7 @@ impl Render for LightboxView {
                         .id("lb-vfullscreen-btn")
                         .size(px(30.0))
                         .rounded(px(8.0))
-                        .bg(if vid_fs {
+                        .bg(if is_fs {
                             pal.accent_soft
                         } else {
                             hexa(0xffffff, 0.08)
@@ -1978,7 +2316,7 @@ impl Render for LightboxView {
                         .cursor_pointer()
                         .hover(|s| s.bg(hexa(0xffffff, 0.18)))
                         .tooltip(move |window, cx| {
-                            Tooltip::new(if vid_fs {
+                            Tooltip::new(if is_fs {
                                 t(lang, "Thu nhỏ video (F / Esc)", "Exit fullscreen (F / Esc)")
                             } else {
                                 t(lang, "Phóng to toàn màn hình (F)", "Fullscreen (F)")
@@ -1988,13 +2326,11 @@ impl Render for LightboxView {
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             view_fs.update(cx, |this, cx| {
-                                this.video_fullscreen = !this.video_fullscreen;
-                                window.toggle_fullscreen();
-                                cx.notify();
+                                this.toggle_fullscreen_mode(window, cx);
                             });
                         })
                         .child(icon(
-                            if vid_fs {
+                            if is_fs {
                                 IconKind::Minimize
                             } else {
                                 IconKind::Maximize
@@ -2082,12 +2418,19 @@ impl Render for LightboxView {
                 })
                 .into_any_element()
         } else {
+            let show_loading_ui =
+                should_show_loading_indicator(self.slide_changed_at.elapsed().as_millis() as u64);
             // Tải bản gốc 100% độ phân giải (`width = 0` → bucket `#orig`, KHÔNG downscale).
             // Trong lúc bản gốc đang giải mã (~20-80ms), hiện tức thì bản preview từ RAM cache
             // (nếu đã mở trong chat) kèm nhãn nhỏ "Đang tải bản gốc…" thay vì khung trống.
             let loaded_orig = request_lb_image(&self.store, &url, 0, rot, cx);
             let orig_failed = loaded_orig.is_none()
                 && media_cache::is_in_fail_backoff(&url, 0, rot, false);
+            let orig_expired = if !url.is_empty() {
+                media_cache::is_expired(&url)
+            } else {
+                !thumb.is_empty() && media_cache::is_expired(&thumb)
+            };
             let (display_img, loading_hd) = if let Some(img) = loaded_orig {
                 (Some(img), false)
             } else {
@@ -2095,6 +2438,20 @@ impl Render for LightboxView {
                     .or_else(|| {
                         if !thumb.is_empty() && thumb != url {
                             media_cache::get_cached(&thumb, 960, rot)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        media_cache::get_cached(&url, media_cache::COMPACT_CHAT_PREVIEW_WIDTH, rot)
+                    })
+                    .or_else(|| {
+                        if !thumb.is_empty() {
+                            media_cache::get_cached(
+                                &thumb,
+                                media_cache::COMPACT_CHAT_PREVIEW_WIDTH,
+                                rot,
+                            )
                         } else {
                             None
                         }
@@ -2107,7 +2464,7 @@ impl Render for LightboxView {
                             None
                         }
                     });
-                (preview, !orig_failed)
+                (preview, !orig_failed && !orig_expired)
             };
             if let Some(arc_img) = display_img {
                 let sz = arc_img.size(0);
@@ -2236,7 +2593,7 @@ impl Render for LightboxView {
                             )
                             .children(ocr_overlays),
                     )
-                    .when(loading_hd, |el| {
+                    .when(loading_hd && show_loading_ui, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -2254,7 +2611,90 @@ impl Render for LightboxView {
                         )
                     })
                     .into_any_element()
-            } else {
+            } else if orig_expired {
+                div()
+                    .w(px(340.0))
+                    .px(px(20.0))
+                    .py(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(hexa(0xffffff, 0.06))
+                    .border_1()
+                    .border_color(hexa(0xf59e0b, 0.35))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(icon(IconKind::Clock, 32.0, hex(0xf59e0b)))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hex(0xf3f6fb))
+                            .text_center()
+                            .child(t(
+                                lang,
+                                "Ảnh không còn trên máy chủ Zalo",
+                                "Photo is no longer on Zalo servers",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hex(0x9aa7bc))
+                            .text_center()
+                            .child(t(
+                                lang,
+                                "Ảnh cũ đã hết hạn lưu trữ hoặc bị xoá nên không thể xem lại",
+                                "This older photo has expired or been deleted and cannot be viewed",
+                            )),
+                    )
+                    .into_any_element()
+            } else if orig_failed {
+                let url_retry = url.clone();
+                let view_retry = cx.entity().clone();
+                div()
+                    .w(px(280.0))
+                    .h(px(190.0))
+                    .rounded(px(14.0))
+                    .bg(hexa(0xffffff, 0.06))
+                    .border_1()
+                    .border_color(hexa(0xffffff, 0.12))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(icon(IconKind::Image, 30.0, hex(0x8a97ad)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(hex(0x8a97ad))
+                            .child(t(lang, "Không thể tải ảnh", "Could not load photo")),
+                    )
+                    .child(
+                        div()
+                            .id("lb-photo-retry")
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(hexa(0xffffff, 0.12))
+                            .border_1()
+                            .border_color(hexa(0xffffff, 0.25))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hex(0xf3f6fb))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hexa(0xffffff, 0.22)))
+                            .child(t(lang, "Thử lại", "Retry"))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                media_cache::clear_failed_for(&url_retry);
+                                view_retry.update(cx, |_, cx| cx.notify());
+                            }),
+                    )
+                    .into_any_element()
+            } else if show_loading_ui {
                 div()
                     .w(px(280.0))
                     .h(px(190.0))
@@ -2275,6 +2715,8 @@ impl Render for LightboxView {
                             .child(t(lang, "Đang tải ảnh…", "Loading photo…")),
                     )
                     .into_any_element()
+            } else {
+                div().w(px(280.0)).h(px(190.0)).into_any_element()
             }
         };
 
@@ -3479,7 +3921,7 @@ impl Render for LightboxView {
                 );
             }
 
-            let filmstrip_entries: Vec<(usize, bool, String, u32)> = {
+            let filmstrip_entries: Vec<(usize, bool, String, String, u32)> = {
                 let s = self.store.read(cx);
                 if let Some(lb) = s.lightbox.as_ref() {
                     let end = win_end.min(lb.items.len());
@@ -3499,7 +3941,7 @@ impl Render for LightboxView {
                             } else {
                                 String::new()
                             };
-                            (i, it.video, thumb_src, thumb_rot)
+                            (i, it.video, thumb_src, it.url.clone(), thumb_rot)
                         })
                         .collect()
                 } else {
@@ -3507,7 +3949,7 @@ impl Render for LightboxView {
                 }
             };
 
-            for (i, is_vid_item, thumb_src, thumb_rot) in filmstrip_entries {
+            for (i, is_vid_item, thumb_src, full_url, thumb_rot) in filmstrip_entries {
                 let active = i == index;
                 let thumb_img = if !thumb_src.is_empty() {
                     request_lb_image(&self.store, &thumb_src, 160, thumb_rot, cx)
@@ -3547,6 +3989,11 @@ impl Render for LightboxView {
                             .size(px(56.0))
                             .object_fit(ObjectFit::Cover),
                     );
+                } else if !is_vid_item
+                    && ((!thumb_src.is_empty() && media_cache::is_expired(&thumb_src))
+                        || (!full_url.is_empty() && media_cache::is_expired(&full_url)))
+                {
+                    cell = cell.child(icon(IconKind::Clock, 16.0, hex(0x94a3b8)));
                 } else {
                     cell = cell.child(icon(
                         if is_vid_item {
@@ -3820,6 +4267,12 @@ impl Render for LightboxView {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_action(cx.listener(
+                |this, _: &crate::ToggleActiveWindowFullScreen, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_fullscreen_mode(window, cx);
+                },
+            ))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
@@ -3829,7 +4282,10 @@ impl Render for LightboxView {
                         this.close_ocr_popup();
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
-                    } else if this.video_fullscreen {
+                    } else if !this.video_url.is_empty()
+                        && is_lightbox_fullscreen(window.is_fullscreen(), this.video_fullscreen)
+                    {
+                        // Esc thoát video fullscreen trước, chưa đóng Lightbox.
                         this.video_fullscreen = false;
                         if window.is_fullscreen() {
                             window.toggle_fullscreen();
@@ -3840,6 +4296,11 @@ impl Render for LightboxView {
                         // → tắt panel ghim) trước khi đóng hẳn lightbox.
                         cx.notify();
                     } else {
+                        // Luôn thoát OS fullscreen trước khi đóng để không kẹt
+                        // trạng thái fullscreen cho lần mở sau (HIGH-03).
+                        if window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        }
                         this.close(cx);
                     }
                 }
@@ -3917,6 +4378,61 @@ impl Render for LightboxView {
                                 .with_easing(gpui::ease_out_quint()),
                             |el, delta| el.opacity(0.25 + 0.75 * delta),
                         ))
+                    })
+                    .when(vid_fs && show_close_btn, |el| {
+                        // Video toàn màn hình ẩn hẳn top_bar: vẽ nút X nổi góc trên phải
+                        // để vẫn đóng được bằng chuột (top_bar không nằm trong cây lúc này).
+                        let view_close_fs = cx.entity().clone();
+                        let view_fs_fs = cx.entity().clone();
+                        el.child(
+                            div()
+                                .id("lb-close-fs")
+                                .absolute()
+                                .top(px(10.0))
+                                .right(px(10.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(lb_tool_btn(
+                                    "lb-fullscreen-fs",
+                                    if cfg!(target_os = "macos") {
+                                        t(
+                                            lang,
+                                            "Thu nhỏ (Ctrl+Cmd+F)",
+                                            "Exit fullscreen (Ctrl+Cmd+F)",
+                                        )
+                                    } else {
+                                        t(lang, "Thu nhỏ (F11)", "Exit fullscreen (F11)")
+                                    },
+                                    IconKind::Minimize,
+                                    None,
+                                    move |window, cx| {
+                                        view_fs_fs.update(cx, |this, cx| {
+                                            this.toggle_fullscreen_mode(window, cx);
+                                        });
+                                    },
+                                ))
+                                .child(lb_tool_btn(
+                                    "lb-close",
+                                    t(lang, "Đóng (Esc)", "Close (Esc)"),
+                                    IconKind::Close,
+                                    None,
+                                    move |window, cx| {
+                                        if window.is_fullscreen() {
+                                            window.toggle_fullscreen();
+                                        }
+                                        view_close_fs.update(cx, |this, cx| {
+                                            if this.video_fullscreen {
+                                                this.video_fullscreen = false;
+                                            }
+                                            this.close(cx);
+                                        });
+                                    },
+                                )),
+                        )
                     })
                     .when_some(ocr_pill_el, |el, p| el.child(p))
                     .when_some(ocr_popup_el, |el, p| el.child(p))
@@ -4001,7 +4517,11 @@ pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_lb_zoom, filmstrip_window};
+    use super::{
+        clamp_lb_zoom, filmstrip_window, is_expired_media_error, is_lightbox_fullscreen,
+        should_show_lightbox_close_button, should_show_loading_indicator,
+        sync_lightbox_fullscreen_state, toggled_video_fullscreen,
+    };
 
     #[test]
     fn filmstrip_window_centers_and_clamps_smoothly() {
@@ -4011,6 +4531,77 @@ mod tests {
         assert_eq!(filmstrip_window(129, 8, 15), (1, 16));
         assert_eq!(filmstrip_window(129, 60, 15), (53, 68));
         assert_eq!(filmstrip_window(129, 128, 15), (114, 129));
+    }
+
+    #[test]
+    fn lightbox_close_button_only_visible_in_fullscreen() {
+        assert!(!should_show_lightbox_close_button(false, false));
+        assert!(should_show_lightbox_close_button(true, false));
+        assert!(should_show_lightbox_close_button(false, true));
+        assert!(should_show_lightbox_close_button(true, true));
+    }
+
+    #[test]
+    fn lightbox_fullscreen_helper_or_of_both_flags() {
+        assert!(!is_lightbox_fullscreen(false, false));
+        assert!(is_lightbox_fullscreen(true, false));
+        assert!(is_lightbox_fullscreen(false, true));
+        assert!(is_lightbox_fullscreen(true, true));
+    }
+
+    #[test]
+    fn os_exit_fullscreen_clears_stuck_video_fullscreen() {
+        // Thoát fullscreen bằng OS/WM (last=true -> current=false): video kẹt
+        // phải bị xoá để nút ✕ (Q3) biến mất ở cửa sổ thường.
+        let synced = sync_lightbox_fullscreen_state(true, false, true);
+        assert!(!synced);
+        assert!(!should_show_lightbox_close_button(false, synced));
+        // Không có chuyển đổi thật: giữ nguyên.
+        assert!(sync_lightbox_fullscreen_state(true, true, true));
+        assert!(sync_lightbox_fullscreen_state(false, false, true));
+        assert!(!sync_lightbox_fullscreen_state(false, false, false));
+        // Vào fullscreen lần đầu: video_fullscreen giữ nguyên (false).
+        assert!(!sync_lightbox_fullscreen_state(false, true, false));
+    }
+
+    #[test]
+    fn flip_photo_fullscreen_to_video_shows_fs_state() {
+        // Ảnh đang fullscreen cửa sổ (window=true, video_fs=false), chuyển
+        // sang video: `is_fs` vẫn true -> nút fullscreen vẽ trạng thái thu nhỏ.
+        assert!(is_lightbox_fullscreen(true, false));
+        assert!(should_show_lightbox_close_button(true, false));
+        // Bấm chuyển đổi trên video lúc đó: next=false (thoát), nhất quán
+        // với icon Minimize đang vẽ theo `is_fs`.
+        assert!(!toggled_video_fullscreen(true, true, false));
+        // Ảnh: chuyển đổi luôn đặt video_fs=false.
+        assert!(!toggled_video_fullscreen(false, true, false));
+        assert!(!toggled_video_fullscreen(false, false, true));
+        // Video ở cửa sổ thường: bấm -> true.
+        assert!(toggled_video_fullscreen(true, false, false));
+    }
+
+    #[test]
+    fn expired_media_error_classifier() {
+        assert!(is_expired_media_error("media_expired"));
+        assert!(is_expired_media_error("HTTP 404"));
+        assert!(is_expired_media_error("lỗi http 410 gone"));
+        assert!(is_expired_media_error("Video đã hết hạn"));
+        // LOW-05: `to_lowercase()` Unicode bắt cả tiếng Việt viết HOA.
+        assert!(is_expired_media_error("VIDEO ĐÃ HẾT HẠN"));
+        assert!(is_expired_media_error("Expired: photo gone"));
+        assert!(is_expired_media_error(
+            "Video không còn trên máy chủ Zalo"
+        ));
+        assert!(!is_expired_media_error("ffmpeg exited with code 1"));
+        assert!(!is_expired_media_error(""));
+    }
+
+    #[test]
+    fn loading_indicator_waits_for_anti_flash_threshold() {
+        assert!(!should_show_loading_indicator(0));
+        assert!(!should_show_loading_indicator(139));
+        assert!(should_show_loading_indicator(140));
+        assert!(should_show_loading_indicator(500));
     }
 
     #[test]

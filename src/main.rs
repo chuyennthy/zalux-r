@@ -44,6 +44,15 @@ gpui::actions!(
     ]
 );
 
+fn defer_active_window_action(cx: &mut App, action: impl FnOnce(&mut gpui::Window) + 'static) {
+    let Some(handle) = cx.active_window() else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| action(window));
+    });
+}
+
 fn detect_display_hz(cx: &App) -> u32 {
     cx.primary_display()
         .and_then(|d| d.refresh_interval())
@@ -206,6 +215,16 @@ struct LightboxWinSlot {
     opening: bool,
     opened_at: Option<std::time::Instant>,
     expect_maximized: bool,
+}
+
+/// Chỉ dùng lại đúng cửa sổ còn tồn tại của phiên đã phát yêu cầu focus.
+fn lightbox_focus_target<T: Copy + Eq>(
+    requested: T,
+    current: Option<T>,
+    same_session: bool,
+    viewer_open_and_unlocked: bool,
+) -> Option<T> {
+    (same_session && viewer_open_and_unlocked && current == Some(requested)).then_some(requested)
 }
 
 #[derive(Default)]
@@ -498,6 +517,98 @@ fn sync_lightbox_window(
             schedule_lightbox_close_reclaim(store.clone(), cx);
         }
     }
+}
+
+/// Đồng bộ vòng đời Lightbox và xử lý riêng yêu cầu focus từ thao tác người dùng.
+fn install_lightbox_window_sync(
+    store: &Entity<app::AppStore>,
+    slot: &Rc<RefCell<LightboxWinSlot>>,
+    cx: &mut App,
+) {
+    let lb_slot = slot.clone();
+    let lb_store = store.clone();
+    cx.observe(store, move |_, cx| {
+        sync_lightbox_window(&lb_store, &lb_slot, cx);
+    })
+    .detach();
+
+    let lb_slot = slot.clone();
+    cx.subscribe(store, move |store, ev: &app::AppEvent, cx| {
+        let app::AppEvent::FocusLightboxWindow { session_gen } = ev else {
+            return;
+        };
+        let Some(handle) = lb_slot.borrow().handle else {
+            // Lần đầu mở (hoặc cửa sổ đang mở dở) đã có focus: true.
+            return;
+        };
+        let session_gen = *session_gen;
+        let slot = lb_slot.clone();
+        // Cửa sổ có thể đang trên ngăn xếp dispatch; đợi cuối lượt
+        // cập nhật để tránh update lồng. Không hẹn giờ hay cướp focus
+        // từ lần notify do background hydrate.
+        cx.defer(move |cx| {
+            let target = {
+                let s = store.read(cx);
+                lightbox_focus_target(
+                    handle,
+                    slot.borrow().handle,
+                    s.session_gen == session_gen,
+                    s.lightbox.is_some()
+                        && s.lightbox_in_window
+                        && s.logged_in
+                        && !s.app_lock.locked(),
+                )
+            };
+            if let Some(target) = target {
+                #[cfg(target_os = "linux")]
+                {
+                    if app::wayland_session() {
+                        let is_active = target
+                            .update(cx, |_, window, _| window.is_window_active())
+                            .unwrap_or(false);
+                        if !is_active {
+                            let (expect_max, opened_at) = {
+                                let mut sl = slot.borrow_mut();
+                                if sl.opening || sl.handle != Some(target) {
+                                    return;
+                                }
+                                let meta = (sl.expect_maximized, sl.opened_at);
+                                sl.handle = None;
+                                sl.opened_at = None;
+                                sl.expect_maximized = false;
+                                meta
+                            };
+                            let _ = target.update(cx, |_, window, _| {
+                                save_lightbox_bounds_guarded(window, expect_max, opened_at);
+                                window.remove_window();
+                            });
+                            sync_lightbox_window(&store, &slot, cx);
+                        }
+                    } else {
+                        let _ = target.update(cx, |_, window, _| {
+                            if !window.is_window_active() {
+                                window.activate_window();
+                            }
+                        });
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut raised = false;
+                    let _ = target.update(cx, |_, window, _| {
+                        if !window.is_window_active() {
+                            window.activate_window();
+                            raised = true;
+                        }
+                    });
+                    if raised {
+                        cx.activate(true);
+                    }
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// Đồng bộ cửa sổ editor chụp màn hình toàn màn hình theo `store.screenshot_session`:
@@ -1079,6 +1190,18 @@ fn main() {
         ui::theme::set_primary_color(&initial_primary);
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
 
+        // Các slot cửa sổ phụ phải khai báo trước các handler toàn cục
+        // (Toggle/Close ở macOS & Linux/Windows cần đối chiếu `win_id`).
+        let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
+        let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let hidden_by_tray = Rc::new(Cell::new(false));
+        let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
+            Rc::new(RefCell::new(None));
+        let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
+        let lightbox_win: Rc<RefCell<LightboxWinSlot>> = Rc::new(RefCell::new(LightboxWinSlot::default()));
+        let screenshot_win: Rc<RefCell<ScreenshotWinSlot>> =
+            Rc::new(RefCell::new(ScreenshotWinSlot::default()));
+
         // Thanh menu bản địa & phím tắt tiêu chuẩn trên macOS (`Cmd+Q`, `Cmd+,`, `Cmd+W`).
         #[cfg(target_os = "macos")]
         {
@@ -1150,24 +1273,63 @@ fn main() {
                 });
             });
             cx.on_action(move |_: &MinimizeActiveWindow, cx| {
-                if let Some(win) = cx.active_window() {
-                    let _ = win.update(cx, |_, window, _| window.minimize_window());
-                }
+                defer_active_window_action(cx, |window| window.minimize_window());
             });
             cx.on_action(move |_: &ZoomActiveWindow, cx| {
-                if let Some(win) = cx.active_window() {
-                    let _ = win.update(cx, |_, window, _| window.zoom_window());
-                }
+                defer_active_window_action(cx, |window| window.zoom_window());
             });
+            let screenshot_win_fs = screenshot_win.clone();
+            let incoming_win_fs = incoming_win.clone();
             cx.on_action(move |_: &ToggleActiveWindowFullScreen, cx| {
-                if let Some(win) = cx.active_window() {
-                    let _ = win.update(cx, |_, window, _| window.toggle_fullscreen());
+                // HIGH-03: cửa sổ chụp màn hình / cuộc gọi đến không hỗ trợ
+                // fullscreen — F11/`Ctrl+Cmd+F` không được phóng nhầm chúng.
+                let blocked = cx.active_window().is_some_and(|h| {
+                    let id = h.window_id();
+                    screenshot_win_fs
+                        .borrow()
+                        .handle
+                        .map(|sh| sh.window_id() == id)
+                        .unwrap_or(false)
+                        || incoming_win_fs
+                            .borrow()
+                            .map(|ih| ih.window_id() == id)
+                            .unwrap_or(false)
+                });
+                if !blocked {
+                    defer_active_window_action(cx, |window| window.toggle_fullscreen());
                 }
             });
+            let main_win_close = main_win.clone();
+            let lightbox_win_close = lightbox_win.clone();
             cx.on_action(move |_: &CloseActiveWindow, cx| {
-                if let Some(win) = cx.active_window() {
-                    let _ = win.update(cx, |_, window, _| window.remove_window());
-                }
+                defer_active_window_action(cx, move |window| {
+                    // HIGH-01: lưu geometry cửa sổ chính/lightbox trước khi
+                    // đóng bằng `Cmd+W` (chỉ khi không fullscreen).
+                    if !window.is_fullscreen() {
+                        let win_id = window.window_handle().window_id();
+                        let is_lightbox = lightbox_win_close
+                            .borrow()
+                            .handle
+                            .map(|h| h.window_id() == win_id)
+                            .unwrap_or(false);
+                        if is_lightbox {
+                            let (expect_max, opened_at) = {
+                                let s = lightbox_win_close.borrow();
+                                (s.expect_maximized, s.opened_at)
+                            };
+                            save_lightbox_bounds_guarded(window, expect_max, opened_at);
+                        } else if main_win_close
+                            .borrow()
+                            .map(|h| h.window_id() == win_id)
+                            .unwrap_or(false)
+                        {
+                            system::SystemManager::save_window_geometry(
+                                system::window_geometry(window),
+                            );
+                        }
+                    }
+                    window.remove_window();
+                });
             });
         }
 
@@ -1207,32 +1369,30 @@ fn main() {
                     }
                 });
             });
+            let screenshot_win_fs = screenshot_win.clone();
+            let incoming_win_fs = incoming_win.clone();
             cx.on_action(move |_: &ToggleActiveWindowFullScreen, cx| {
-                if let Some(win) = cx.active_window() {
-                    let _ = win.update(cx, |_, window, _| window.toggle_fullscreen());
+                // HIGH-03: không phóng nhầm cửa sổ chụp màn hình / cuộc gọi đến.
+                let blocked = cx.active_window().is_some_and(|h| {
+                    let id = h.window_id();
+                    screenshot_win_fs
+                        .borrow()
+                        .handle
+                        .map(|sh| sh.window_id() == id)
+                        .unwrap_or(false)
+                        || incoming_win_fs
+                            .borrow()
+                            .map(|ih| ih.window_id() == id)
+                            .unwrap_or(false)
+                });
+                if !blocked {
+                    defer_active_window_action(cx, |window| window.toggle_fullscreen());
                 }
             });
         }
 
-        let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
-        let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
-        let hidden_by_tray = Rc::new(Cell::new(false));
-        let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
-            Rc::new(RefCell::new(None));
-        let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
-        let lightbox_win: Rc<RefCell<LightboxWinSlot>> = Rc::new(RefCell::new(LightboxWinSlot::default()));
-        let screenshot_win: Rc<RefCell<ScreenshotWinSlot>> =
-            Rc::new(RefCell::new(ScreenshotWinSlot::default()));
-        // Đồng bộ cửa sổ lightbox riêng theo vòng đời `store.lightbox` (#105 mở rộng):
-        // mở khi có lightbox, đóng (và lưu hình học) khi đóng.
-        {
-            let lb_slot = lightbox_win.clone();
-            let lb_store = store.clone();
-            cx.observe(&store, move |_, cx| {
-                sync_lightbox_window(&lb_store, &lb_slot, cx);
-            })
-            .detach();
-        }
+        // Đồng bộ cửa sổ lightbox riêng theo vòng đời và thao tác mở media.
+        install_lightbox_window_sync(&store, &lightbox_win, cx);
         // Đồng bộ cửa sổ editor chụp màn hình theo `store.screenshot_session`.
         {
             let ss_store = store.clone();
@@ -1383,20 +1543,26 @@ fn main() {
                     });
                 }
                 app::AppEvent::SyncIncomingCallWindow(popup) => {
+                    // Không giữ `RefMut` xuyên qua `sync_incoming_window`: hàm này có thể gọi
+                    // `window.remove_window()` kích hoạt đồng bộ `cx.on_window_closed`.
+                    let mut handle = incoming_win_sub.borrow_mut().take();
                     ui::call_window::sync_incoming_window(
-                        &mut incoming_win_sub.borrow_mut(),
+                        &mut handle,
                         store.clone(),
                         popup.clone(),
                         cx,
                     );
+                    *incoming_win_sub.borrow_mut() = handle;
                 }
                 app::AppEvent::SyncActiveCallWindow(snap) => {
+                    let mut handle = active_win_sub.borrow_mut().take();
                     ui::active_call_window::sync_active_call_window(
-                        &mut active_win_sub.borrow_mut(),
+                        &mut handle,
                         store.clone(),
                         snap.clone(),
                         cx,
                     );
+                    *active_win_sub.borrow_mut() = handle;
                 }
                 app::AppEvent::StartScreenshotCapture { exclude_zalux } => {
                     let exclude_zalux = *exclude_zalux;
@@ -1657,18 +1823,84 @@ fn main() {
             let reopening_closed = reopening_main.clone();
             let hidden_closed = hidden_by_tray.clone();
             let store_closed = store.clone();
+            let lightbox_win_closed = lightbox_win.clone();
+            let screenshot_win_closed = screenshot_win.clone();
+            let incoming_win_closed = incoming_win.clone();
+            let active_win_closed = active_win.clone();
             cx.on_window_closed(move |cx, win_id| {
-                let mut guard = main_win_closed.borrow_mut();
-                if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
-                    *guard = None;
+                // Dùng `try_borrow_mut()` phòng vệ re-entrant trên mọi slot `RefCell`:
+                // `window.remove_window()` kích hoạt `on_window_closed` đồng bộ ngay
+                // trong vòng gọi đóng cửa sổ, tuyệt đối không được panic `RefCell already borrowed`.
+                let main_closed = main_win_closed
+                    .try_borrow_mut()
+                    .map(|mut guard| {
+                        if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
+                            *guard = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if main_closed {
                     system::SystemManager::set_window_focused(false);
-                    if !*reopening_closed.borrow() {
+                    if !reopening_closed.try_borrow().map(|r| *r).unwrap_or(false) {
                         ui::app_lock::lock(&store_closed, cx);
                     }
                 }
-                drop(guard);
 
-                if *reopening_closed.borrow() {
+                // HIGH-01: `remove_window()` (Cmd+W trên macOS) bỏ qua
+                // `on_window_should_close` — dọn các slot cửa sổ phụ ngay tại
+                // chốt đóng tập trung này, không để handle chết khoá cứng.
+                let lb_closed = lightbox_win_closed
+                    .try_borrow_mut()
+                    .map(|mut slot| {
+                        if slot.handle.map(|h| h.window_id() == win_id).unwrap_or(false) {
+                            slot.handle = None;
+                            slot.opening = false;
+                            slot.opened_at = None;
+                            slot.expect_maximized = false;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if lb_closed {
+                    store_closed.update(cx, |s, cx| {
+                        s.lightbox = None;
+                        s.lightbox_in_window = false;
+                        cx.notify();
+                    });
+                    schedule_lightbox_close_reclaim(store_closed.clone(), cx);
+                }
+                let ss_closed = screenshot_win_closed
+                    .try_borrow_mut()
+                    .map(|mut slot| {
+                        if slot.handle.map(|h| h.window_id() == win_id).unwrap_or(false) {
+                            slot.handle = None;
+                            slot.opening = false;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if ss_closed {
+                    app::screenshot_actions::close_screenshot_session(store_closed.clone(), cx);
+                }
+                if let Ok(mut slot) = incoming_win_closed.try_borrow_mut() {
+                    if slot.map(|h| h.window_id() == win_id).unwrap_or(false) {
+                        *slot = None;
+                    }
+                }
+                if let Ok(mut slot) = active_win_closed.try_borrow_mut() {
+                    if slot.map(|h| h.window_id() == win_id).unwrap_or(false) {
+                        *slot = None;
+                    }
+                }
+
+                if reopening_closed.try_borrow().map(|r| *r).unwrap_or(false) {
                     return;
                 }
 
@@ -1846,7 +2078,18 @@ mod stdio_log_tests {
 
 #[cfg(test)]
 mod wave_b2_window_tests {
-    use super::{lightbox_clamped_size, should_start_minimized};
+    use super::{lightbox_clamped_size, lightbox_focus_target, should_start_minimized};
+
+    #[test]
+    fn lightbox_focus_request_only_targets_existing_viewer_in_current_session() {
+        assert_eq!(lightbox_focus_target(1, Some(1), true, true), Some(1));
+        // Closing, replacing the window, switching accounts or locking the app
+        // during deferred dispatch must not raise another window.
+        assert_eq!(lightbox_focus_target(1, None, true, true), None);
+        assert_eq!(lightbox_focus_target(1, Some(2), true, true), None);
+        assert_eq!(lightbox_focus_target(1, Some(1), false, true), None);
+        assert_eq!(lightbox_focus_target(1, Some(1), true, false), None);
+    }
 
     #[test]
     fn lightbox_clamped_size_never_below_960x640() {
