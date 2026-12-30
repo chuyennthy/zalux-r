@@ -332,11 +332,8 @@ pub(crate) fn sync_noti_setting(file: &str) {
 /// Thứ tự player được thử; pure fn nhận bộ dò tồn tại executable.
 /// Ưu tiên GStreamer CLI (đúng hướng "gstreamer playback nếu khả thi"),
 /// rồi PipeWire/Pulse native, ALSA, và các fallback decode-đa-dịnh-dạng.
-pub fn choose_player<P>(has: P, is_wav: bool) -> Option<&'static str>
-where
-    P: Fn(&str) -> bool,
-{
-    let candidates: &[&str] = if is_wav {
+fn player_candidates(is_wav: bool) -> &'static [&'static str] {
+    if is_wav {
         &[
             "afplay",
             "gst-play-1.0",
@@ -350,8 +347,26 @@ where
     } else {
         // mp3/ogg: paplay/aplay không decode được định dạng → bỏ qua
         &["afplay", "gst-play-1.0", "pw-play", "ffplay", "mpg123", "mpv", "cvlc"]
-    };
-    candidates.iter().copied().find(|c| has(c))
+    }
+}
+
+/// Mọi player khả dụng theo đúng thứ tự ưu tiên fallback (để `play` thử lần lượt).
+pub(crate) fn available_players<P>(has: P, is_wav: bool) -> Vec<&'static str>
+where
+    P: Fn(&str) -> bool,
+{
+    player_candidates(is_wav)
+        .iter()
+        .copied()
+        .filter(|c| has(c))
+        .collect()
+}
+
+pub fn choose_player<P>(has: P, is_wav: bool) -> Option<&'static str>
+where
+    P: Fn(&str) -> bool,
+{
+    player_candidates(is_wav).iter().copied().find(|c| has(c))
 }
 
 /// Player hỗ trợ trực tiếp định dạng nén voice (`.aac`, `.m4a`, `.opus`, `.ogg`, `.amr`).
@@ -432,25 +447,69 @@ pub fn transcode_audio_to_temp_wav(file: &Path) -> Result<PathBuf, String> {
     Ok(tmp)
 }
 
+/// Vai trò âm thanh để PipeWire gắn đúng media-role: chuông gọi đến không bị
+/// tắt tiếng oan khi hệ thống đang ở chế độ không làm phiền thông báo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioRole {
+    Notification,
+    Ringtone,
+    Media,
+}
+
 /// Args của từng player (khớp theo binary do `choose_player` trả về).
-fn player_args(player: &str, file: &Path) -> Vec<String> {
-    let path = file.display().to_string();
+/// Đường dẫn file đi qua `OsString` (không `.display().to_string()` để không mất
+/// byte UTF-8 lạ) và đứng sau `--` (hoặc `-i` cho `ffplay`) để tên file bắt đầu
+/// bằng `-` không bị player hiểu nhầm là cờ.
+fn player_args(
+    player: &str,
+    file: &Path,
+    role: AudioRole,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let path = OsString::from(file.as_os_str());
+    let sep = if player == "ffplay" { "-i" } else { "--" };
     match player {
-        "gst-play-1.0" => vec!["--quiet".into(), "--no-interactive".into(), path],
-        "pw-play" => vec![path],
-        "paplay" => vec![path],
-        "aplay" => vec![path],
+        // macOS `afplay` không hỗ trợ `--` (coi `--` là tên file và lỗi mở file):
+        // với đường dẫn tương đối bắt đầu bằng `-`, gắn tiền tố `./` thay cho `--`.
+        "afplay" => {
+            let safe_path = if file.is_relative()
+                && file
+                    .to_str()
+                    .is_some_and(|s| s.starts_with('-'))
+            {
+                Path::new(".").join(file).into_os_string()
+            } else {
+                path
+            };
+            vec![safe_path]
+        }
+        "gst-play-1.0" => vec!["--quiet".into(), "--no-interactive".into(), sep.into(), path],
+        "pw-play" => vec![
+            match role {
+                AudioRole::Notification => "--media-role=Notification",
+                AudioRole::Ringtone => "--media-role=Phone",
+                AudioRole::Media => "--media-role=Music",
+            }
+            .into(),
+            "-P".into(),
+            "application.name=Zalux".into(),
+            sep.into(),
+            path,
+        ],
+        "paplay" => vec![sep.into(), path],
+        "aplay" => vec![sep.into(), path],
         "ffplay" => vec![
             "-nodisp".into(),
             "-autoexit".into(),
             "-loglevel".into(),
             "quiet".into(),
+            sep.into(),
             path,
         ],
-        "mpg123" => vec!["-q".into(), path],
-        "mpv" => vec!["--no-video".into(), "--really-quiet".into(), path],
-        "cvlc" => vec!["--play-and-exit".into(), "--quiet".into(), path],
-        _ => vec![path],
+        "mpg123" => vec!["-q".into(), sep.into(), path],
+        "mpv" => vec!["--no-video".into(), "--really-quiet".into(), sep.into(), path],
+        "cvlc" => vec!["--play-and-exit".into(), "--quiet".into(), sep.into(), path],
+        _ => vec![sep.into(), path],
     }
 }
 
@@ -613,14 +672,18 @@ mod win_audio {
 }
 
 #[allow(dead_code)]
-fn spawn_player_with_name(player: &str, file: &Path) -> Option<std::process::Child> {
+fn spawn_player_with_name(
+    player: &str,
+    file: &Path,
+    role: AudioRole,
+) -> Option<std::process::Child> {
     let mut cmd = std::process::Command::new(player);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.args(player_args(player, file))
+    cmd.args(player_args(player, file, role))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -628,13 +691,13 @@ fn spawn_player_with_name(player: &str, file: &Path) -> Option<std::process::Chi
 }
 
 #[allow(dead_code)]
-fn spawn_player(file: &Path) -> Option<std::process::Child> {
+fn spawn_player(file: &Path, role: AudioRole) -> Option<std::process::Child> {
     let is_wav = file
         .extension()
         .map(|e| e.eq_ignore_ascii_case("wav"))
         .unwrap_or(false);
     let player = choose_player(which, is_wav)?;
-    spawn_player_with_name(player, file)
+    spawn_player_with_name(player, file, role)
 }
 
 /// Dừng bản nghe thử đang phát (nếu có).
@@ -749,13 +812,13 @@ pub fn play_preview_checked(file: &Path) -> Result<u64, String> {
         };
         if is_compressed_voice_audio(file) {
             if let Some(player) = choose_voice_player(which) {
-                if let Some(child) = spawn_player_with_name(player, file) {
+                if let Some(child) = spawn_player_with_name(player, file, AudioRole::Media) {
                     return store_child(child, None);
                 }
             }
             // Không có ffplay/mpv/afplay/cvlc → giải mã sang WAV PCM qua ffmpeg rồi phát bằng pw-play/paplay/aplay.
             let wav = transcode_audio_to_temp_wav(file)?;
-            let Some(child) = spawn_player(&wav) else {
+            let Some(child) = spawn_player(&wav, AudioRole::Media) else {
                 let _ = fs::remove_file(&wav);
                 return Err(
                     "Không tìm thấy trình phát âm thanh (ffplay, mpv, pw-play hoặc paplay)".into(),
@@ -763,11 +826,11 @@ pub fn play_preview_checked(file: &Path) -> Result<u64, String> {
             };
             return store_child(child, Some(wav));
         }
-        if let Some(child) = spawn_player(file) {
+        if let Some(child) = spawn_player(file, AudioRole::Media) {
             return store_child(child, None);
         }
         let wav = transcode_audio_to_temp_wav(file)?;
-        let Some(child) = spawn_player(&wav) else {
+        let Some(child) = spawn_player(&wav, AudioRole::Media) else {
             let _ = fs::remove_file(&wav);
             return Err("Không tìm thấy trình phát âm thanh trên hệ thống".into());
         };
@@ -837,7 +900,7 @@ fn start_ring_loop(kind: RingKind, resolve: fn(&Path, &ShellSettings) -> Option<
         #[cfg(target_os = "windows")]
         win_audio::run_ringtone_loop(&file, || ring_state().gen == gen);
         #[cfg(not(target_os = "windows"))]
-        run_ring_loop(gen, || spawn_player(&file));
+        run_ring_loop(gen, || spawn_player(&file, AudioRole::Ringtone));
         // Không phát được thì trả lượt lại để lần gọi sau thử tiếp.
         let mut ring = ring_state();
         if ring.gen == gen {
@@ -972,7 +1035,115 @@ fn which(name: &str) -> bool {
     which_in_dirs(std::env::split_paths(&path), name, cfg!(target_os = "windows"))
 }
 
-/// Phát file âm (best-effort, non-blocking — spawn detached).
+/// Kết quả chờ tiến trình con có timeout cứng (MED-01).
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug)]
+enum ChildWait {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Failed(std::io::Error),
+}
+
+/// Chờ tiến trình con tối đa `timeout` (poll `try_wait` mỗi 25ms). Quá hạn thì
+/// `kill()` + `wait()` để thu hoạch, không để lại tiến trình zombie.
+#[cfg(not(target_os = "windows"))]
+fn wait_child_timeout(child: &mut std::process::Child, timeout: std::time::Duration) -> ChildWait {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildWait::Exited(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ChildWait::TimedOut;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return ChildWait::Failed(e),
+        }
+    }
+}
+
+/// Việc phát âm thông báo trên worker duy nhất (MED-01): tìm player (`which`
+/// quét `$PATH`), phân giải file mặc định và chạy subprocess đều diễn ra ở
+/// worker — không bao giờ trên GPUI UI thread.
+#[cfg(not(target_os = "windows"))]
+enum NotiSoundJob {
+    File(PathBuf),
+    Default,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn noti_sound_tx() -> std::sync::mpsc::SyncSender<NotiSoundJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<NotiSoundJob>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<NotiSoundJob>(8);
+        let _ = std::thread::Builder::new()
+            .name("zalux-noti-sound".into())
+            .spawn(move || {
+                for job in rx {
+                    let file = match job {
+                        NotiSoundJob::File(p) => Some(p),
+                        NotiSoundJob::Default => {
+                            let dir = sounds_dir();
+                            let cfg = window_state::settings();
+                            resolve_notification_sound(&dir, &cfg)
+                        }
+                    };
+                    if let Some(file) = file {
+                        play_file_with_players(&file, AudioRole::Notification);
+                    }
+                }
+            });
+        tx
+    })
+    .clone()
+}
+
+/// Phát 1 file bằng player đầu tiên thành công; mỗi player chờ tối đa 10 giây.
+#[cfg(not(target_os = "windows"))]
+fn play_file_with_players(file: &Path, role: AudioRole) {
+    let is_wav = file
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false);
+    let players = available_players(which, is_wav);
+    if players.is_empty() {
+        debug!("[shell] không có audio player nào — bỏ qua sound");
+        return;
+    }
+    for player in players {
+        let mut cmd = std::process::Command::new(player);
+        cmd.args(player_args(player, file, role))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                match wait_child_timeout(&mut child, std::time::Duration::from_secs(10)) {
+                    ChildWait::Exited(status) if status.success() => return,
+                    ChildWait::Exited(status) => {
+                        debug!("[shell] {player} thoát với status {status} — thử player kế tiếp");
+                    }
+                    ChildWait::TimedOut => {
+                        debug!("[shell] {player} quá 10 giây — đã kill, thử player kế tiếp");
+                    }
+                    ChildWait::Failed(e) => {
+                        debug!("[shell] chờ {player} thất bại: {e} — thử player kế tiếp");
+                    }
+                }
+            }
+            Err(e) => {
+                debug!("[shell] spawn {player} thất bại: {e} — thử player kế tiếp");
+            }
+        }
+    }
+}
+
+/// Phát file âm (best-effort, non-blocking). Non-Windows: chỉ đẩy việc vào
+/// worker duy nhất qua kênh bounded (bão tin nhắn không nổ thread/tiến trình).
 pub fn play(file: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -981,31 +1152,32 @@ pub fn play(file: &Path) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let is_wav = file
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("wav"))
-            .unwrap_or(false);
-        let Some(player) = choose_player(which, is_wav) else {
-            debug!("[shell] không có audio player nào — bỏ qua sound");
-            return;
-        };
-        let mut cmd = std::process::Command::new(player);
-        cmd.args(player_args(player, file))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if cmd.spawn().is_err() {
-            debug!("[shell] spawn {player} thất bại — bỏ qua sound");
+        if noti_sound_tx()
+            .try_send(NotiSoundJob::File(file.to_path_buf()))
+            .is_err()
+        {
+            debug!("[shell] hàng đợi âm thông báo đầy/đã đóng — bỏ qua 1 tiếng chuông");
         }
     }
 }
 
 /// Điểm gọi cho notification: sound dir + settings → resolve file → play.
+/// Non-Windows việc phân giải + tìm player chạy trên worker (MED-01).
 pub fn play_notification_sound() {
-    let dir = sounds_dir();
-    let cfg = window_state::settings();
-    if let Some(file) = resolve_notification_sound(&dir, &cfg) {
-        play(&file);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if noti_sound_tx().try_send(NotiSoundJob::Default).is_err() {
+            debug!("[shell] hàng đợi âm thông báo đầy/đã đóng — bỏ qua 1 tiếng chuông");
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let dir = sounds_dir();
+        let cfg = window_state::settings();
+        if let Some(file) = resolve_notification_sound(&dir, &cfg) {
+            play(&file);
+        }
     }
 }
 
@@ -1277,15 +1449,139 @@ mod tests {
 
     #[test]
     fn player_args_shape() {
+        use std::ffi::OsString;
         let p = Path::new("/x/noti.wav");
-        assert_eq!(player_args("paplay", p), vec!["/x/noti.wav".to_string()]);
-        let ff = player_args("ffplay", p);
+        // paplay: đường dẫn đứng sau `--` dưới dạng OsString nguyên vẹn.
+        assert_eq!(
+            player_args("paplay", p, AudioRole::Notification),
+            vec![OsString::from("--"), OsString::from("/x/noti.wav")]
+        );
+        let ff = player_args("ffplay", p, AudioRole::Media);
         assert_eq!(ff[0], "-nodisp");
-        assert!(ff.contains(&"-autoexit".to_string()));
-        assert_eq!(*ff.last().unwrap(), "/x/noti.wav");
-        let g = player_args("gst-play-1.0", p);
+        assert!(ff.contains(&OsString::from("-autoexit")));
+        assert!(ff.contains(&OsString::from("-i")));
+        assert_eq!(*ff.last().unwrap(), OsString::from("/x/noti.wav"));
+        let g = player_args("gst-play-1.0", p, AudioRole::Media);
         assert_eq!(g[0], "--quiet");
-        assert!(g.contains(&"--no-interactive".to_string()));
+        assert!(g.contains(&OsString::from("--no-interactive")));
+        // pw-play: đủ 3 media-role theo AudioRole, luôn kèm application.name.
+        for (role, expect_role) in [
+            (AudioRole::Notification, "--media-role=Notification"),
+            (AudioRole::Ringtone, "--media-role=Phone"),
+            (AudioRole::Media, "--media-role=Music"),
+        ] {
+            let pw = player_args("pw-play", p, role);
+            assert!(pw.contains(&OsString::from(expect_role)), "{role:?}: {pw:?}");
+            assert!(pw.contains(&OsString::from("-P")));
+            assert!(pw.contains(&OsString::from("application.name=Zalux")));
+            assert_eq!(*pw.last().unwrap(), OsString::from("/x/noti.wav"));
+        }
+        // Đường dẫn bắt đầu bằng `-` phải đứng sau `--` (ffplay: sau `-i`)
+        // để player không hiểu nhầm thành cờ.
+        let dash = Path::new("-noti.wav");
+        for player in ["paplay", "pw-play", "gst-play-1.0"] {
+            let args = player_args(player, dash, AudioRole::Notification);
+            let sep = args.iter().position(|a| a == "--").expect("phải có --");
+            let at = args
+                .iter()
+                .position(|a| *a == OsString::from("-noti.wav"))
+                .expect("phải có đường dẫn");
+            assert!(sep < at, "{player}: {args:?}");
+        }
+        let ff_dash = player_args("ffplay", dash, AudioRole::Media);
+        let sep = ff_dash.iter().position(|a| a == "-i").expect("phải có -i");
+        let at = ff_dash
+            .iter()
+            .position(|a| *a == OsString::from("-noti.wav"))
+            .expect("phải có đường dẫn");
+        assert!(sep < at, "ffplay: {ff_dash:?}");
+        // macOS `afplay` không nhận `--`; file bắt đầu bằng `-` gắn tiền tố `./`.
+        assert_eq!(
+            player_args("afplay", p, AudioRole::Notification),
+            vec![OsString::from("/x/noti.wav")]
+        );
+        assert_eq!(
+            player_args("afplay", dash, AudioRole::Notification),
+            vec![OsString::from("./-noti.wav")]
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn wait_child_timeout_exits_and_kills_hung_child() {
+        use std::time::{Duration, Instant};
+        // Thoát 0 nhanh → Exited success.
+        let mut ok_child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh exit 0");
+        match wait_child_timeout(&mut ok_child, Duration::from_secs(5)) {
+            ChildWait::Exited(s) => assert!(s.success()),
+            other => panic!("kỳ vọng Exited thành công, got {other:?}"),
+        }
+        // Thoát non-zero → Exited nhưng không success (caller thử player kế).
+        let mut bad_child = std::process::Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .expect("spawn sh exit 3");
+        match wait_child_timeout(&mut bad_child, Duration::from_secs(5)) {
+            ChildWait::Exited(s) => assert!(!s.success()),
+            other => panic!("kỳ vọng Exited thất bại, got {other:?}"),
+        }
+        // Treo quá timeout → TimedOut, tiến trình đã bị kill+wait (0 zombie):
+        // `try_wait` sau đó phải báo đã thoát ngay.
+        let mut hung = std::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn sh sleep");
+        let started = Instant::now();
+        let outcome = wait_child_timeout(&mut hung, Duration::from_millis(200));
+        assert!(
+            matches!(outcome, ChildWait::TimedOut),
+            "kỳ vọng TimedOut, got {outcome:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(hung.try_wait(), Ok(Some(_))),
+            "tiến trình treo phải đã được thu hoạch (0 zombie)"
+        );
+    }
+
+    #[test]
+    fn available_players_preserves_fallback_order() {
+        let wav = available_players(|_| true, true);
+        assert_eq!(
+            wav,
+            vec![
+                "afplay",
+                "gst-play-1.0",
+                "pw-play",
+                "paplay",
+                "aplay",
+                "ffplay",
+                "mpv",
+                "cvlc"
+            ]
+        );
+        let mp3 = available_players(|_| true, false);
+        assert_eq!(
+            mp3,
+            vec![
+                "afplay",
+                "gst-play-1.0",
+                "pw-play",
+                "ffplay",
+                "mpg123",
+                "mpv",
+                "cvlc"
+            ]
+        );
+        // Phần tử đầu vẫn là lựa chọn của choose_player khi lọc theo bộ dò tồn tại.
+        assert_eq!(
+            available_players(|n| n == "pw-play" || n == "paplay", true),
+            vec!["pw-play", "paplay"]
+        );
+        assert!(available_players(|_| false, true).is_empty());
     }
 
     #[test]

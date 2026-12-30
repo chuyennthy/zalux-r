@@ -409,6 +409,16 @@ pub fn notify_incoming(msg: IncomingMessage) {
         st.decide(&cfg, focused, &msg, now)
     };
     let Some(req) = req else { return };
+    #[cfg(target_os = "macos")]
+    {
+        if !req.thread_id.is_empty() {
+            if let Ok(mut posted) = posted_threads().lock() {
+                posted.insert(req.thread_id.clone());
+            }
+        }
+        macos_messages::enqueue(move || show(&req));
+    }
+    #[cfg(not(target_os = "macos"))]
     std::thread::spawn(move || show(&req));
 }
 
@@ -548,6 +558,10 @@ fn notification_identifier(thread_id: &str, dbus_id: u32) -> String {
 #[cfg(any(target_os = "macos", test))]
 fn thread_id_from_identifier(identifier: &str) -> Option<&str> {
     let rest = identifier.strip_prefix(NOTIFICATION_ID_PREFIX)?;
+    // MED-11: bắt đúng cả `zalux:call:a:b` (rsplit cũ suy ra thread_id "call:a").
+    if rest.starts_with("call:") {
+        return None;
+    }
     let (thread_id, _) = rest.rsplit_once(NOTIFICATION_ID_SEPARATOR)?;
     // Identifier cuộc gọi đến (`zalux:call:{call_id}`) không chứa thread_id:
     // bấm vào banner cuộc gọi không mở hội thoại nào.
@@ -555,6 +569,160 @@ fn thread_id_from_identifier(identifier: &str) -> Option<&str> {
         return None;
     }
     Some(thread_id)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn belongs_to_read_thread(identifier: &str, threads: &std::collections::HashSet<String>) -> bool {
+    thread_id_from_identifier(identifier).is_some_and(|tid| threads.contains(tid))
+}
+
+/// Hội thoại đã từng phát thông báo macOS (MED-11): ghi ngay khi enqueue
+/// `show` (và trong `show_macos_un`), xoá khi dismiss — tránh bắn XPC vô ích
+/// cho hội thoại chưa từng có thông báo macOS nào.
+#[cfg(target_os = "macos")]
+fn posted_threads() -> &'static Mutex<std::collections::HashSet<String>> {
+    static POSTED_THREADS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    POSTED_THREADS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn dismiss_read_threads<'a>(threads: impl IntoIterator<Item = &'a str>) {
+    let threads: std::collections::HashSet<String> = threads
+        .into_iter()
+        .filter(|tid| !tid.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // Chỉ dismiss các hội thoại thật sự đã có thông báo đang chờ; các thread
+    // còn lại bị loại khỏi tập dismiss và không phát làn XPC nào.
+    let threads: std::collections::HashSet<String> = {
+        let mut posted = posted_threads().lock().unwrap_or_else(|e| e.into_inner());
+        threads
+            .into_iter()
+            .filter(|tid| posted.remove(tid))
+            .collect()
+    };
+    if !threads.is_empty() {
+        macos_messages::enqueue_dismiss(threads);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_messages {
+    use std::collections::HashSet;
+    use std::ptr::NonNull;
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Duration;
+
+    use block2::RcBlock;
+    use objc2_foundation::{NSArray, NSString};
+    use objc2_user_notifications::{UNNotification, UNNotificationRequest, UNUserNotificationCenter};
+
+    type ShowJob = Box<dyn FnOnce() + Send>;
+
+    /// Hàng đợi thông báo macOS tách show/dismiss để gom nhóm được các lệnh
+    /// dismiss liên tiếp thành một làn XPC duy nhất (MED-11).
+    enum Job {
+        Show(ShowJob),
+        Dismiss(HashSet<String>),
+    }
+
+    const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    pub(super) fn enqueue(job: impl FnOnce() + Send + 'static) {
+        enqueue_job(Job::Show(Box::new(job)));
+    }
+
+    pub(super) fn enqueue_dismiss(threads: HashSet<String>) {
+        enqueue_job(Job::Dismiss(threads));
+    }
+
+    fn enqueue_job(job: Job) {
+        static QUEUE: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::spawn(move || {
+                let mut next_job: Option<Job> = None;
+                loop {
+                    let Some(job) = next_job.take().or_else(|| rx.recv().ok()) else {
+                        break;
+                    };
+                    match job {
+                        Job::Show(f) => objc2::rc::autoreleasepool(|_| f()),
+                        Job::Dismiss(first) => {
+                            // Chỉ gom các job Dismiss LIỀN KỀ nhau; gặp Show thì
+                            // dừng và giữ lại chạy sau để bảo toàn thứ tự FIFO
+                            // (không bao giờ đảo Dismiss chạy trước Show cũ hơn).
+                            let mut threads = first;
+                            while let Ok(peek) = rx.try_recv() {
+                                match peek {
+                                    Job::Dismiss(more) => threads.extend(more),
+                                    Job::Show(f) => {
+                                        next_job = Some(Job::Show(f));
+                                        break;
+                                    }
+                                }
+                            }
+                            dismiss(&threads);
+                        }
+                    }
+                }
+            });
+            tx
+        });
+        let _ = queue.send(job);
+    }
+
+    pub(super) fn dismiss(threads: &HashSet<String>) {
+        if !super::macos_delegate::is_bundled() {
+            return;
+        }
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let (tx, pending) = mpsc::channel();
+        let requests = RcBlock::new(move |items: NonNull<NSArray<UNNotificationRequest>>| {
+            let items = unsafe { items.as_ref() };
+            let ids: Vec<_> = (0..items.count())
+                .map(|i| items.objectAtIndex(i).identifier().to_string())
+                .collect();
+            let _ = tx.send(ids);
+        });
+        center.getPendingNotificationRequestsWithCompletionHandler(&requests);
+        remove_matching(&center, threads, pending, true);
+
+        let (tx, delivered) = mpsc::channel();
+        let notifications = RcBlock::new(move |items: NonNull<NSArray<UNNotification>>| {
+            let items = unsafe { items.as_ref() };
+            let ids: Vec<_> = (0..items.count())
+                .map(|i| items.objectAtIndex(i).request().identifier().to_string())
+                .collect();
+            let _ = tx.send(ids);
+        });
+        center.getDeliveredNotificationsWithCompletionHandler(&notifications);
+        remove_matching(&center, threads, delivered, false);
+    }
+
+    fn remove_matching(
+        center: &UNUserNotificationCenter,
+        threads: &HashSet<String>,
+        result: mpsc::Receiver<Vec<String>>,
+        pending: bool,
+    ) {
+        let Ok(ids) = result.recv_timeout(QUERY_TIMEOUT) else {
+            return;
+        };
+        let matches: Vec<_> = ids
+            .iter()
+            .filter(|id| super::belongs_to_read_thread(id, threads))
+            .map(|id| NSString::from_str(id))
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let ids = NSArray::from_retained_slice(&matches);
+        if pending {
+            center.removePendingNotificationRequestsWithIdentifiers(&ids);
+        }
+        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -703,6 +871,14 @@ fn show_macos_un(title: &str, body: &str, identifier: &str, with_sound: bool, im
         trigger.as_deref().map(|v| &**v),
     );
     center.addNotificationRequest_withCompletionHandler(&request, None);
+    // MED-11: ghi nhận hội thoại này đã có thông báo macOS đang chờ, để
+    // `dismiss_read_threads` chỉ phát XPC khi thật sự có gì để đóng.
+    // Identifier cuộc gọi (`zalux:call:...`) không mang thread_id nên tự loại.
+    if let Some(tid) = thread_id_from_identifier(identifier) {
+        if let Ok(mut posted) = posted_threads().lock() {
+            posted.insert(tid.to_string());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1255,6 +1431,20 @@ mod notification_identifier_tests {
     use super::{notification_identifier, thread_id_from_identifier};
 
     #[test]
+    fn dismiss_only_messages_from_read_threads() {
+        let threads = ["g1", "group:77"].map(String::from).into_iter().collect();
+        for tid in ["g1", "group:77"] {
+            for id in [1, 2] {
+                let key = notification_identifier(tid, id);
+                assert!(super::belongs_to_read_thread(&key, &threads));
+            }
+        }
+        for id in ["zalux:g10:1", "zalux:call:1", "other:g1:1", "zalux:g1"] {
+            assert!(!super::belongs_to_read_thread(id, &threads));
+        }
+    }
+
+    #[test]
     fn identifier_round_trips_the_thread_id() {
         let identifier = notification_identifier("g123", 42);
         assert_eq!(thread_id_from_identifier(&identifier), Some("g123"));
@@ -1273,5 +1463,7 @@ mod notification_identifier_tests {
         assert_eq!(thread_id_from_identifier("zalux::5"), None);
         // Identifier cuộc gọi đến không được hiểu thành thread_id "call".
         assert_eq!(thread_id_from_identifier("zalux:call:123"), None);
+        // MED-11: cả dạng `zalux:call:a:b` (call-id chứa dấu `:`) cũng là của cuộc gọi.
+        assert_eq!(thread_id_from_identifier("zalux:call:a:b"), None);
     }
 }

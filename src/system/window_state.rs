@@ -422,6 +422,9 @@ pub struct ShellSettings {
     pub sidebar_droplet_y_ratio: f32,
     /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
     pub sidebar_collapsed: bool,
+    /// Bề rộng panel Thông tin do người dùng kéo (`260..=640`; `None` = mặc định responsive).
+    #[serde(default)]
+    pub info_panel_width: Option<f32>,
     /// Ghim hàng "Tin nhắn từ người lạ" ngay dưới các hội thoại ghim thường (#97).
     pub strangers_pinned: bool,
     /// Pillar B/C (S5): nhấn Enter sau khi chọn vùng chụp thì gửi ngay (mặc định `true`).
@@ -502,6 +505,7 @@ impl Default for ShellSettings {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
+            info_panel_width: None,
             strangers_pinned: false,
             screenshot_default_send: true,
             screenshot_show_loupe: true,
@@ -669,6 +673,16 @@ impl ShellSettings {
                     if let Some(f) = v.as_f64() {
                         if f.is_finite() {
                             out.sidebar_droplet_y_ratio = (f as f32).clamp(0.12, 0.88);
+                        }
+                    }
+                }
+                "info_panel_width" => {
+                    if v.is_null() {
+                        out.info_panel_width = None;
+                    } else if let Some(n) = v.as_f64() {
+                        if n.is_finite() {
+                            let clamped = (n as f32).clamp(260.0, 640.0);
+                            out.info_panel_width = Some((clamped * 2.0).round() / 2.0);
                         }
                     }
                 }
@@ -896,6 +910,10 @@ impl ShellSettings {
         } else {
             self.sidebar_droplet_y_ratio = self.sidebar_droplet_y_ratio.clamp(0.12, 0.88);
         }
+        self.info_panel_width = match self.info_panel_width {
+            Some(w) if w.is_finite() => Some((w.clamp(260.0, 640.0) * 2.0).round() / 2.0),
+            _ => None,
+        };
         self.noti_sound = sanitize_file_name(&self.noti_sound);
         self.ringtone = sanitize_file_name(&self.ringtone);
         // Phím tắt chỉnh tay/hỏng → chuẩn hoá lại, không hợp lệ thì về mặc định theo field.
@@ -1633,6 +1651,7 @@ mod tests {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
+            info_panel_width: Some(420.0),
             strangers_pinned: true,
             screenshot_default_send: false,
             screenshot_show_loupe: false,
@@ -1646,7 +1665,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 45);
+        assert_eq!(obj.len(), 46);
         // 5 trường mới (S5) serialize/deserialize chuẩn.
         assert_eq!(v["screenshot_default_send"], false);
         assert_eq!(v["screenshot_show_loupe"], false);
@@ -1665,6 +1684,7 @@ mod tests {
         assert_eq!(v["sidebar_droplet_color"], "primary");
         assert_eq!(v["sidebar_bubble_ttl_ms"], 3000);
         assert_eq!(v["sidebar_collapsed"], true);
+        assert_eq!(v["info_panel_width"], 420.0);
         assert_eq!(v["composer_fmt"]["open"], true);
         assert_eq!(v["composer_fmt"]["bold"], true);
         assert_eq!(v["composer_fmt"]["color"], "db342e");
@@ -1692,6 +1712,29 @@ mod tests {
         assert_eq!(v["quick_reply_enabled"], true);
         let back: ShellSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn info_panel_width_patch_clamps_roundtrips_and_resets_on_null() {
+        let base = ShellSettings::default();
+        assert_eq!(base.info_panel_width, None);
+        let patched = base.merged_with_patch(&serde_json::json!({ "info_panel_width": 420.0 }));
+        assert_eq!(patched.info_panel_width, Some(420.0));
+        let clamped_low =
+            base.merged_with_patch(&serde_json::json!({ "info_panel_width": 10.0 }));
+        assert_eq!(clamped_low.info_panel_width, Some(260.0));
+        let clamped_high =
+            base.merged_with_patch(&serde_json::json!({ "info_panel_width": 900.0 }));
+        assert_eq!(clamped_high.info_panel_width, Some(640.0));
+        let reset = patched.merged_with_patch(&serde_json::json!({
+            "info_panel_width": serde_json::Value::Null
+        }));
+        assert_eq!(reset.info_panel_width, None);
+        let saved = serde_json::to_string(&patched).unwrap();
+        let loaded: ShellSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.info_panel_width, Some(420.0));
+        let old: ShellSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.info_panel_width, None);
     }
 
     #[test]
