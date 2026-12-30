@@ -1,4 +1,4 @@
-//! Panel Thông tin hội thoại (300px bên phải) & Popup Hồ sơ Cá nhân / Nhóm thuần GPUI.
+//! Panel Thông tin hội thoại (bên phải, có thể co giãn) & Popup Hồ sơ Cá nhân / Nhóm thuần GPUI.
 //!
 //! Exports:
 //! - `InfoPanelView` (`Entity` implementing `Render`, sở hữu `InputState` cho biệt danh,
@@ -36,6 +36,173 @@ use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
 use crate::ui::profile;
 use crate::ui::theme::{Palette, hex, hexa, palette};
+
+const DEFAULT_INFO_WIDTH: f32 = 300.0;
+const MIN_INFO_WIDTH: f32 = 260.0;
+const MAX_INFO_WIDTH: f32 = 640.0;
+const MIN_CHAT_WIDTH: f32 = 440.0;
+
+/// Một nguồn bề rộng cho cả Shell, panel (kể cả Kho lưu trữ) và bubble chat.
+/// Chỉ clamp bề rộng hiển thị — giữ lựa chọn gốc khi người dùng thu hẹp cửa sổ.
+pub(crate) fn effective_info_panel_width(viewport: f32, preferred: Option<f32>) -> f32 {
+    let vw = if viewport.is_finite() && viewport > 100.0 {
+        viewport
+    } else {
+        1180.0
+    };
+    let (min_w, max_w, default_w) = if vw < super::OVERLAY_INFO_BP as f32 {
+        // Drawer vẫn chừa vùng scrim để đóng; mặc định như panel cũ.
+        let max_w = (vw - 44.0).clamp(1.0, MAX_INFO_WIDTH);
+        let min_w = MIN_INFO_WIDTH.min(max_w);
+        let default_w = (vw - 64.0 - 44.0).clamp(min_w, 312.0f32.min(max_w));
+        (min_w, max_w, default_w)
+    } else {
+        // Chừa cả sidebar khi đang thu gọn để mở lại không làm tràn chat.
+        let nav_w = 64.0 + super::sidebar::compute_sidebar_width(false, f64::from(vw));
+        let max_w = (vw - nav_w - MIN_CHAT_WIDTH).clamp(MIN_INFO_WIDTH, MAX_INFO_WIDTH);
+        (MIN_INFO_WIDTH, max_w, DEFAULT_INFO_WIDTH)
+    };
+    preferred
+        .filter(|w| w.is_finite())
+        .unwrap_or(default_w)
+        .clamp(min_w, max_w)
+}
+
+pub(crate) fn dragged_info_panel_width(
+    viewport: f32,
+    start_width: f32,
+    start_x: f32,
+    current_x: f32,
+) -> f32 {
+    effective_info_panel_width(viewport, Some(start_width + start_x - current_x))
+}
+
+/// Tính `(cols, tile_px, gap_px)` cho lưới Ảnh/Video của InfoPanel theo bề rộng `info_width`.
+/// - Vùng nội dung khả dụng: `inner_w = (info_width - 25.0).max(190.0)` (trừ viền trái 1px + padding 12px×2).
+/// - Kích thước ô mục tiêu cố định `TILE_PX = 86.0`, khoảng cách tối thiểu `MIN_GAP = 5.0`.
+/// - Khi quá hẹp (< 3×86 + 2×5 = 268px): giữ 3 cột và thu gọn `tile` vừa khít không tràn ngang.
+/// - Khi rộng hơn: tăng `cols` (3 → 4 → 5 → 6...) mỗi khi đủ chỗ cho thêm 1 cột `86px`;
+///   ở khoảng giữa trước khi lên cột mới, phân bổ đều khoảng trống vào `gap_px`.
+pub(crate) fn compute_info_media_grid(info_width: f32) -> (usize, f32, f32) {
+    const TILE_PX: f32 = 86.0;
+    const MIN_GAP: f32 = 5.0;
+    const MIN_COLS: usize = 3;
+    let inner_w = (info_width - 25.0).max(190.0);
+    let min_three = MIN_COLS as f32 * TILE_PX + (MIN_COLS - 1) as f32 * MIN_GAP;
+    if inner_w < min_three {
+        let tile = ((inner_w - (MIN_COLS - 1) as f32 * MIN_GAP) / MIN_COLS as f32)
+            .floor()
+            .max(56.0);
+        return (MIN_COLS, tile, MIN_GAP);
+    }
+    let cols = (((inner_w + MIN_GAP) / (TILE_PX + MIN_GAP)).floor() as usize).max(MIN_COLS);
+    let gap = ((inner_w - cols as f32 * TILE_PX) / (cols - 1) as f32)
+        .floor()
+        .max(MIN_GAP);
+    (cols, TILE_PX, gap)
+}
+
+#[cfg(test)]
+mod info_panel_width_tests {
+    use super::*;
+
+    #[test]
+    fn info_media_grid_shrinks_tile_when_too_narrow() {
+        let (cols, tile, gap) = compute_info_media_grid(260.0);
+        assert_eq!(cols, 3);
+        assert!(tile < 86.0);
+        assert_eq!(gap, 5.0);
+        assert!(3.0 * tile + 2.0 * gap <= 235.0);
+    }
+
+    #[test]
+    fn info_media_grid_three_cols_at_default_width() {
+        let (cols, tile, gap) = compute_info_media_grid(300.0);
+        assert_eq!(cols, 3);
+        assert_eq!(tile, 86.0);
+        assert!(gap >= 5.0);
+        assert!(3.0 * tile + 2.0 * gap <= 275.0);
+    }
+
+    #[test]
+    fn info_media_grid_spreads_gap_between_column_thresholds() {
+        let (_, _, gap300) = compute_info_media_grid(300.0);
+        let (cols340, tile340, gap340) = compute_info_media_grid(340.0);
+        assert_eq!(cols340, 3);
+        assert_eq!(tile340, 86.0);
+        assert!(gap340 > gap300);
+    }
+
+    #[test]
+    fn info_media_grid_four_cols_from_384() {
+        let (cols, tile, gap) = compute_info_media_grid(384.0);
+        assert_eq!(cols, 4);
+        assert_eq!(tile, 86.0);
+        assert!(gap >= 5.0);
+        let (_, _, gap384) = compute_info_media_grid(384.0);
+        let (cols430, tile430, gap430) = compute_info_media_grid(430.0);
+        assert_eq!(cols430, 4);
+        assert_eq!(tile430, 86.0);
+        assert!(gap430 > gap384);
+    }
+
+    #[test]
+    fn info_media_grid_five_and_six_cols_when_wider() {
+        assert_eq!(compute_info_media_grid(475.0).0, 5);
+        assert_eq!(compute_info_media_grid(475.0).1, 86.0);
+        for w in [566.0_f32, 640.0] {
+            let (cols, tile, gap) = compute_info_media_grid(w);
+            assert_eq!(cols, 6, "width {w}");
+            assert_eq!(tile, 86.0);
+            let inner = (w - 25.0).max(190.0);
+            assert!(cols as f32 * tile + (cols - 1) as f32 * gap <= inner);
+        }
+    }
+
+    #[test]
+    fn info_media_grid_invariant_holds_across_widths() {
+        for w in [260.0_f32, 300.0, 340.0, 384.0, 430.0, 475.0, 566.0, 640.0] {
+            let (cols, tile, gap) = compute_info_media_grid(w);
+            let inner = (w - 25.0).max(190.0);
+            assert!(
+                cols as f32 * tile + (cols - 1) as f32 * gap <= inner + 0.01,
+                "w={w} cols={cols} tile={tile} gap={gap} inner={inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn responsive_default_preserves_docked_and_overlay_sizes() {
+        assert_eq!(effective_info_panel_width(1920.0, None), 300.0);
+        assert_eq!(effective_info_panel_width(1160.0, None), 300.0);
+        assert_eq!(effective_info_panel_width(1000.0, None), 312.0);
+        assert_eq!(effective_info_panel_width(350.0, None), 260.0);
+    }
+
+    #[test]
+    fn wider_info_panel_keeps_chat_or_overlay_scrim_accessible() {
+        assert_eq!(effective_info_panel_width(1920.0, Some(900.0)), 640.0);
+        assert_eq!(effective_info_panel_width(1160.0, Some(640.0)), 336.0);
+        assert_eq!(effective_info_panel_width(500.0, Some(640.0)), 456.0);
+        assert_eq!(effective_info_panel_width(260.0, Some(640.0)), 216.0);
+        assert_eq!(effective_info_panel_width(1920.0, Some(10.0)), 260.0);
+    }
+
+    #[test]
+    fn drag_uses_start_width_and_logical_coordinates_without_accumulation() {
+        assert_eq!(dragged_info_panel_width(1920.0, 300.0, 1600.0, 1360.0), 540.0);
+        assert_eq!(dragged_info_panel_width(1920.0, 300.0, 1600.0, 1700.0), 260.0);
+        assert_eq!(dragged_info_panel_width(800.0, 312.0, 488.0, 300.0), 500.0);
+        assert_eq!(effective_info_panel_width(1920.0, Some(f32::NAN)), 300.0);
+    }
+
+    #[test]
+    fn viewport_clamp_does_not_mutate_preferred_width() {
+        let preferred = Some(580.0);
+        assert_eq!(effective_info_panel_width(1160.0, preferred), 336.0);
+        assert_eq!(effective_info_panel_width(1920.0, preferred), 580.0);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Hỗ trợ thuần dùng chung giữa InfoPanelView, GroupCard & PersonCard
@@ -634,19 +801,21 @@ impl InfoPanelView {
         .detach();
     }
 
-    fn render_photo_grid_3col(
+    fn render_photo_grid_responsive(
         &self,
         photos: &[api::MediaPhoto],
         limit: usize,
+        info_width: f32,
         pal: Palette,
         cx: &mut App,
     ) -> AnyElement {
+        let (cols, tile_px, gap_px) = compute_info_media_grid(info_width);
         let slice = &photos[..photos.len().min(limit)];
-        let mut col = div().flex().flex_col().gap(px(5.0));
-        for (row_i, chunk) in slice.chunks(3).enumerate() {
-            let mut row = div().flex().items_center().gap(px(5.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(6.0));
+        for (row_i, chunk) in slice.chunks(cols).enumerate() {
+            let mut row = div().w_full().flex().items_center().gap(px(gap_px));
             for (ci, p) in chunk.iter().enumerate() {
-                let idx = row_i * 3 + ci;
+                let idx = row_i * cols + ci;
                 let hint = photo_hint(&p.kind);
                 let ms = m::media_src(hint, &p.thumb, &p.url, &p.href);
                 let preview = if ms.preview.is_empty() {
@@ -666,12 +835,17 @@ impl InfoPanelView {
                 let ctx_mid = p.msg_id.clone();
                 let ctx_cid = p.cli_id.clone();
                 let ctx_ts = p.ts;
+                // HIGH-10: không vẽ nút Play lên video đã hết hạn.
+                let is_expired_vid = is_vid
+                    && (crate::app::media_cache::is_expired(&preview)
+                        || crate::app::media_cache::is_expired(&ctx_url));
 
                 let mut cell = div()
                     .id(SharedString::from(format!("info-ph-{idx}")))
                     .relative()
-                    .w(px(86.0))
-                    .h(px(86.0))
+                    .w(px(tile_px))
+                    .h(px(tile_px))
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .bg(pal.surface2)
@@ -719,14 +893,14 @@ impl InfoPanelView {
                         &preview,
                         160,
                         0,
-                        86.0,
-                        86.0,
+                        tile_px,
+                        tile_px,
                         8.0,
                         pal,
                         cx,
                     ));
 
-                if is_vid {
+                if is_vid && !is_expired_vid {
                     cell = cell.child(
                         div()
                             .absolute()
@@ -789,6 +963,12 @@ impl InfoPanelView {
         let badge_bg = ext_badge_color(ext);
         let date_lbl = fmt_rel_time(f.ts, lang);
         let name_hint = m::file_name_hint("file", &f.title, &f.href);
+        let full_file_name = if f.title.is_empty() {
+            name_hint.clone()
+        } else {
+            f.title.clone()
+        };
+        let tooltip_name = full_file_name.clone();
         let local_p = saved_files
             .get(&f.href)
             .cloned()
@@ -983,10 +1163,14 @@ impl InfoPanelView {
                     .gap(px(2.0))
                     .child(
                         div()
+                            .id(SharedString::from(format!("info-fname-{idx}")))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text)
-                            .child(crate::ui::bubbles::file_name_label(&f.title.clone())),
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_name.clone()).build(window, cx)
+                            })
+                            .child(crate::ui::bubbles::file_name_label(&full_file_name)),
                     )
                     .child(meta_sub),
             )
@@ -1136,6 +1320,7 @@ impl InfoPanelView {
         downloading: &HashSet<String>,
         lang: Lang,
         pal: Palette,
+        info_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let q = crate::ui::sidebar::fold_vi_search(self.archive_search_input.read(cx).value().trim());
@@ -1266,7 +1451,8 @@ impl InfoPanelView {
                     );
                 } else {
                     let vis_limit = self.archive_photo_limit.max(48);
-                    body = body.child(self.render_photo_grid_3col(photos, vis_limit, pal, cx));
+                    body = body
+                        .child(self.render_photo_grid_responsive(photos, vis_limit, info_width, pal, cx));
                     if photos_total > vis_limit {
                         let remaining = photos_total - vis_limit;
                         let view_more = cx.entity().clone();
@@ -1430,7 +1616,7 @@ impl InfoPanelView {
         }
 
         div()
-            .w(px(300.0))
+            .w(px(info_width))
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
@@ -1463,10 +1649,17 @@ impl InfoPanelView {
 impl Render for InfoPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cur_archive_tab = self.archive_tab;
+        let live_vw = logical(window.viewport_size().width);
+        let info_width = effective_info_panel_width(
+            live_vw,
+            self.store.read(cx).info_panel_preferred_width,
+        );
+        let (preview_cols, _, _) = compute_info_media_grid(info_width);
+        let preview_photo_limit = preview_cols * 2;
         let photo_slice_limit = if cur_archive_tab == Some(0) {
             self.archive_photo_limit.max(48)
         } else {
-            6
+            preview_photo_limit
         };
         let (
             show_info,
@@ -1606,6 +1799,7 @@ impl Render for InfoPanelView {
                 &downloading_files,
                 lang,
                 pal,
+                info_width,
                 cx,
             );
         }
@@ -2412,7 +2606,13 @@ impl Render for InfoPanelView {
                 } else {
                     let view_all_ph = cx.entity().clone();
                     sec_media = sec_media
-                        .child(self.render_photo_grid_3col(&photos, 6, pal, cx))
+                        .child(self.render_photo_grid_responsive(
+                            &photos,
+                            preview_photo_limit,
+                            info_width,
+                            pal,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .id("info-see-all-ph")
@@ -2434,7 +2634,7 @@ impl Render for InfoPanelView {
                                         cx.notify();
                                     });
                                 })
-                                .child(if photos_total > 6 {
+                                .child(if photos_total > preview_photo_limit {
                                     format!(
                                         "{} ({})",
                                         t(lang, "Xem tất cả", "View all"),
@@ -3464,6 +3664,75 @@ impl Render for InfoPanelView {
                     }
                 }
 
+                if !is_cloud {
+                    let hidden_unlocked =
+                        self.store.read(cx).unlocked_hidden.contains(&tid);
+                    if !thread.hidden || hidden_unlocked {
+                        let auto_dl = self
+                            .store
+                            .read(cx)
+                            .auto_download_threads
+                            .contains(&tid);
+                        let st_adl = self.store.clone();
+                        let tid_adl = tid.clone();
+                        sec_security = sec_security.child(
+                            div()
+                                .id("info-sec-auto-dl-row")
+                                .px(px(9.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    chat_actions::toggle_thread_auto_download(
+                                        st_adl.clone(),
+                                        tid_adl.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(icon(IconKind::Download, 15.0, pal.muted))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .text_color(pal.text)
+                                                        .child(t(
+                                                            lang,
+                                                            "Tự động tải tệp",
+                                                            "Auto-download files",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(pal.muted)
+                                                        .child(t(
+                                                            lang,
+                                                            "Tin mới · ≤ 20 MB",
+                                                            "New files · ≤ 20 MB",
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(render_toggle_switch(auto_dl, true, pal)),
+                        );
+                    }
+                }
+
                 let st_h = self.store.clone();
                 let tid_h = tid.clone();
                 let name_h = thread.name.clone();
@@ -3673,16 +3942,10 @@ impl Render for InfoPanelView {
             body = body.child(danger);
         }
 
-        let live_vw = logical(window.viewport_size().width);
-        let is_overlay = live_vw > 100.0 && live_vw < 1160.0;
-        let info_w = if is_overlay {
-            (live_vw - 64.0 - 44.0).clamp(260.0, 312.0)
-        } else {
-            300.0
-        };
+        let is_overlay = live_vw > 100.0 && live_vw < super::OVERLAY_INFO_BP as f32;
         div()
             .id("info-panel")
-            .w(px(info_w))
+            .w(px(info_width))
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)

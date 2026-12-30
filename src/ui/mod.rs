@@ -139,6 +139,17 @@ pub(crate) fn should_resize_window_on_login(
     !cur_maximized && !want_maximized && (cur_w < 500.0 || cur_h < 560.0)
 }
 
+#[derive(Clone, Copy)]
+struct InfoResizeDrag {
+    start_x: f32,
+    start_width: f32,
+    overlay: bool,
+    session_gen: u64,
+    /// LOW-04: chỉ ghi đĩa khi đã thực sự kéo đổi bề rộng; click đơn vào
+    /// viền 8px không tạo lượt ghi thừa.
+    moved: bool,
+}
+
 /// Cửa sổ chính của Zalux trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
@@ -199,6 +210,7 @@ pub struct RootShell {
     floating_slide_progress: f32,
     floating_slide_target: f32,
     floating_slide_seq: u64,
+    info_resize_drag: Option<InfoResizeDrag>,
     droplet_dragging: bool,
     droplet_drag_start_y: f32,
     droplet_drag_start_ratio: f32,
@@ -218,6 +230,157 @@ pub struct RootShell {
 }
 
 impl RootShell {
+    fn render_resizable_info_panel(
+        &self,
+        width: f32,
+        overlay: bool,
+        pal: theme::Palette,
+        lang: crate::i18n::Lang,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let dragging = self.info_resize_drag.is_some();
+        let mut pill = div()
+            .absolute()
+            .top(gpui::relative(0.5))
+            .left(px(2.0))
+            .mt(px(-14.0))
+            .w(px(3.0))
+            .h(px(28.0))
+            .rounded_full()
+            .bg(if dragging { pal.accent } else { pal.border_strong });
+        pill = if dragging {
+            pill.opacity(1.0)
+        } else {
+            pill.opacity(0.0)
+                .group_hover("info-panel-resize-grp", |el| el.opacity(0.9))
+        };
+        let handle = div()
+            .id("info-panel-resize")
+            .group("info-panel-resize-grp")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(8.0))
+            .occlude()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .when(dragging, |el| el.bg(pal.accent_soft))
+            .hover(move |el| el.bg(pal.accent_soft))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(crate::i18n::t(
+                    lang,
+                    "Kéo để đổi chiều rộng · Nhấp đúp để đặt lại",
+                    "Drag to resize · Double-click to reset",
+                ))
+                .build(window, cx)
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if this.store.read(cx).app_lock.locked() {
+                    return;
+                }
+                if ev.click_count >= 2 {
+                    this.info_resize_drag = None;
+                    this.store.update(cx, |s, cx| {
+                        s.info_panel_preferred_width = None;
+                        cx.notify();
+                    });
+                    this.persist_info_panel_width(cx);
+                } else {
+                    this.info_resize_drag = Some(InfoResizeDrag {
+                        start_x: logical(ev.position.x),
+                        start_width: width,
+                        overlay,
+                        session_gen: this.store.read(cx).session_gen,
+                        moved: false,
+                    });
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.stop_info_resize(cx);
+            }))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(pill);
+        div()
+            .relative()
+            .h_full()
+            .w(px(width))
+            .flex_shrink_0()
+            .child(info::render_info_panel(&self.info))
+            .child(handle)
+            .into_any_element()
+    }
+
+    /// Lưu bền bề rộng panel Thông tin. Chỉ gọi khi kết thúc kéo/nhấp đúp đặt lại
+    /// (không ghi đĩa trong lúc di chuột); `update_settings` ghi nền qua luồng riêng.
+    fn persist_info_panel_width(&mut self, cx: &mut Context<Self>) {
+        let width_to_save = self.store.read(cx).info_panel_preferred_width;
+        let updated = system::SystemManager::update_shell_settings(
+            serde_json::json!({ "info_panel_width": width_to_save }),
+        );
+        self.store.update(cx, |s, _| {
+            // LOW-04: giữ nguyên giá trị đã clamp trong `update_shell_settings`,
+            // không ghi đè ngược bằng bề rộng thô chưa chuẩn hoá.
+            s.shell_settings = updated;
+        });
+    }
+
+    fn stop_info_resize(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.info_resize_drag.take() {
+            // Click đơn vào viền (chưa kéo) không ghi đĩa thừa.
+            if drag.moved {
+                self.persist_info_panel_width(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn update_info_resize(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.info_resize_drag else {
+            return;
+        };
+        let vw = logical(window.viewport_size().width);
+        let s = self.store.read(cx);
+        let overlay = vw > 100.0 && vw < OVERLAY_INFO_BP as f32;
+        if event.pressed_button != Some(MouseButton::Left)
+            || !window.is_window_active()
+            || !s.logged_in
+            || !s.show_info
+            || s.rail_tab == 1
+            || s.active.is_none()
+            || s.app_lock.locked()
+            || s.session_gen != drag.session_gen
+            || overlay != drag.overlay
+        {
+            self.stop_info_resize(cx);
+            return;
+        }
+        let current_width = info::effective_info_panel_width(vw, s.info_panel_preferred_width);
+        cx.stop_propagation();
+        let next = info::dragged_info_panel_width(
+            vw,
+            drag.start_width,
+            drag.start_x,
+            logical(event.position.x),
+        );
+        if (current_width - next).abs() >= 0.5 {
+            if let Some(d) = self.info_resize_drag.as_mut() {
+                d.moved = true;
+            }
+            self.store.update(cx, |s, cx| {
+                s.info_panel_preferred_width = Some(next);
+                cx.notify();
+            });
+        }
+    }
+
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
 
@@ -260,7 +423,8 @@ impl RootShell {
                     || this.last_caption_theme.1 != settings.oled_dark
                 {
                     this.last_caption_theme = (settings.theme.clone(), settings.oled_dark);
-                    sync_native_titlebar(window, &settings.theme);
+                    let caption_theme = this.last_caption_theme.0.clone();
+                    sync_native_titlebar(window, &caption_theme, &mut *cx);
                 }
             }
             let unread = this.store.read(cx).unread_total();
@@ -315,6 +479,7 @@ impl RootShell {
                     cx.notify();
                 }
                 AppEvent::FocusMainWindow
+                | AppEvent::FocusLightboxWindow { .. }
                 | AppEvent::TrayUnavailable
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
@@ -333,10 +498,13 @@ impl RootShell {
             #[cfg(target_os = "windows")]
             if active {
                 // Recheck contrast settings when coming back from Windows Settings.
-                sync_native_titlebar(window, &this.store.read(cx).shell_settings.theme);
+                let caption_theme = this.store.read(cx).shell_settings.theme.clone();
+                sync_native_titlebar(window, &caption_theme, &mut *cx);
             }
             if !active {
                 this.cancel_droplet_drag(cx);
+                // MED-10: mất focus giữa chừng vẫn lưu bề rộng đã kéo.
+                this.stop_info_resize(cx);
             } else if this.store.read(cx).logged_in {
                 if this.store.read(cx).app_lock.locked() {
                     return;
@@ -402,7 +570,7 @@ impl RootShell {
             let changed = theme::sync_window_appearance(window.appearance());
             let cur_theme = this.store.read(cx).shell_settings.theme.clone();
             #[cfg(target_os = "windows")]
-            sync_native_titlebar(window, &cur_theme);
+            sync_native_titlebar(window, &cur_theme, &mut *cx);
             if changed && cur_theme.eq_ignore_ascii_case("system") {
                 theme::sync_gpui_component_theme(&cur_theme, Some(window), cx);
                 cx.notify();
@@ -424,7 +592,7 @@ impl RootShell {
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
         #[cfg(target_os = "windows")]
         let last_caption_theme = {
-            sync_native_titlebar(window, &initial_theme);
+            sync_native_titlebar(window, &initial_theme, &mut *cx);
             (initial_theme.clone(), store.read(cx).shell_settings.oled_dark)
         };
 
@@ -486,6 +654,7 @@ impl RootShell {
             floating_slide_progress: 0.0,
             floating_slide_target: 0.0,
             floating_slide_seq: 0,
+            info_resize_drag: None,
             droplet_dragging: false,
             droplet_drag_start_y: 0.0,
             droplet_drag_start_ratio: initial_drop_y,
@@ -947,6 +1116,12 @@ impl RootShell {
         };
 
         if key == "escape" {
+            // MED-10: đang kéo InfoPanel mà bấm Esc thì kết thúc + lưu ngay.
+            if self.info_resize_drag.is_some() {
+                self.stop_info_resize(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.droplet_dragging {
                 self.cancel_droplet_drag(cx);
                 cx.stop_propagation();
@@ -1337,9 +1512,9 @@ fn render_mobile_contacts_tabs(
 }
 
 #[cfg(target_os = "windows")]
-fn sync_native_titlebar(window: &Window, theme_name: &str) {
+fn sync_native_titlebar(window: &Window, theme_name: &str, cx: &mut App) {
     let pal = theme::palette(theme_name);
-    system::window_caption::sync(window, pal.bg2.to_rgb(), pal.text.to_rgb());
+    system::window_caption::sync(window, pal.bg2.to_rgb(), pal.text.to_rgb(), cx);
 }
 
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
@@ -1708,6 +1883,26 @@ impl Render for RootShell {
             self.droplet_hovered = false;
         }
 
+        if self.info_resize_drag.is_some_and(|drag| {
+            let s = self.store.read(cx);
+            !logged_in
+                || !show_info
+                || rail_tab == 1
+                || !has_active
+                || !window.is_window_active()
+                || s.app_lock.locked()
+                || s.session_gen != drag.session_gen
+                || info_overlay != drag.overlay
+        }) {
+            // MED-10: drag đã kéo thật phải lưu bề rộng trước khi dọn,
+            // không bỏ trống `= None` làm mất chiều rộng vừa kéo.
+            if self.info_resize_drag.is_some_and(|drag| drag.moved) {
+                self.stop_info_resize(cx);
+            } else {
+                self.info_resize_drag = None;
+            }
+        }
+
         let unread_peek_open = if unread_peek_open && total_visible_unread == 0 {
             self.peek_popover_hovered = false;
             self.unread_peek_closing = false;
@@ -1790,6 +1985,10 @@ impl Render for RootShell {
 
         let with_info = show_info && rail_tab != 1 && has_active;
         let show_info_overlay = with_info && info_overlay;
+        let info_width = info::effective_info_panel_width(
+            vw as f32,
+            self.store.read(cx).info_panel_preferred_width,
+        );
 
         if show_info_overlay && !self.last_show_info {
             self.local_info_anim_gen = self.local_info_anim_gen.wrapping_add(1);
@@ -2002,7 +2201,9 @@ impl Render for RootShell {
                     .child(chat_el),
             );
             if with_info && !info_overlay {
-                main_stage = main_stage.child(info::render_info_panel(&self.info));
+                main_stage = main_stage.child(self.render_resizable_info_panel(
+                    info_width, false, pal, lang, cx,
+                ));
             }
         }
 
@@ -2051,7 +2252,7 @@ impl Render for RootShell {
                     spread_radius: px(0.0),
                     inset: false,
                 }])
-                .child(info::render_info_panel(&self.info))
+                .child(self.render_resizable_info_panel(info_width, true, pal, lang, cx))
                 .with_animation(
                     ("overlay-info-drawer-in", info_anim_key),
                     Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
@@ -2657,6 +2858,27 @@ impl Render for RootShell {
                     this.finish_droplet_drag_or_click(cx);
                 }));
             root = root.child(drag_capture);
+        }
+
+        // Giữ sự kiện kéo khi con trỏ rời mép panel; không để click/drag xuyên xuống chat.
+        if self.info_resize_drag.is_some() {
+            root = root.child(
+                div()
+                    .id("info-resize-drag-capture")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(Self::update_info_resize))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.stop_info_resize(cx);
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.stop_info_resize(cx);
+                    }))
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            );
         }
 
         // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,

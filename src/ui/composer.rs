@@ -138,6 +138,65 @@ fn is_suggest_stopword(ascii_word: &str) -> bool {
     )
 }
 
+/// Các chốt thuần để áp một kết quả dán bất đồng bộ (HIGH-09): chỉ chèn văn
+/// bản nền khi mọi điều kiện tại thời điểm chụp snapshot vẫn còn nguyên vẹn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AsyncPasteGuard {
+    seq_matches: bool,
+    logged_in: bool,
+    session_matches: bool,
+    thread_matches: bool,
+    app_locked: bool,
+    send_locked: bool,
+    is_composing: bool,
+    window_active: bool,
+    input_focused: bool,
+    value_unchanged: bool,
+    selection_unchanged: bool,
+}
+
+/// Snapshot chụp tại thời điểm bắt đầu dán bất đồng bộ (HIGH-09).
+#[derive(Clone, Debug)]
+struct AsyncPasteSnapshot {
+    seq: u64,
+    sess_gen: u64,
+    active_tid: Option<String>,
+    before_val: String,
+    before_sel: std::ops::Range<usize>,
+}
+
+fn should_apply_async_paste(g: &AsyncPasteGuard) -> bool {
+    g.seq_matches
+        && g.logged_in
+        && g.session_matches
+        && g.thread_matches
+        && !g.app_locked
+        && !g.send_locked
+        && !g.is_composing
+        && g.window_active
+        && g.input_focused
+        && g.value_unchanged
+        && g.selection_unchanged
+}
+
+fn is_plain_text_paste_shortcut(
+    key: &str,
+    ctrl: bool,
+    platform: bool,
+    alt: bool,
+    shift: bool,
+    is_macos: bool,
+) -> bool {
+    if !key.eq_ignore_ascii_case("v") || !shift || alt {
+        return false;
+    }
+    if is_macos {
+        ctrl || platform
+    } else {
+        ctrl && !platform
+    }
+}
+
 /// Quy tắc emoji -> từ khoá tìm sticker gợi ý.
 const STICKER_EMOJI_RULES: &[(&[char], &str)] = &[
     (&['😂', '🤣', '😄', '😆', '😁', '😀', '🙂', '😊', '😜', '🤪', '😝', '😛', '😹'], "cười"),
@@ -828,6 +887,10 @@ pub struct ComposerView {
     mention_sel_idx: usize,
     mention_last_query: String,
     mention_dismissed_at: Option<usize>,
+    /// Chuỗi chốt chống race cho dán bất đồng bộ (HIGH-09): mỗi lần dán
+    /// (Ctrl+Shift+V hoặc Ctrl+V trên X11) tăng 1; kết quả nền chỉ áp khi
+    /// chuỗi chưa đổi (chưa có lần dán mới chen vào).
+    plain_paste_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -1063,6 +1126,7 @@ impl ComposerView {
             mention_sel_idx: 0,
             mention_last_query: String::new(),
             mention_dismissed_at: None,
+            plain_paste_seq: 0,
             _subs: subs,
         }
     }
@@ -1265,6 +1329,166 @@ impl ComposerView {
             ed.set_selected_range(selection, cx);
             ed.focus(window, cx);
         });
+    }
+
+    /// Áp kết quả dán văn bản nền nếu toàn bộ chốt `AsyncPasteGuard` còn đúng
+    /// (HIGH-09). Tuyệt đối không gọi `focus` cướp focus khi ô soạn đã mất focus.
+    fn apply_async_paste_text(
+        &mut self,
+        text: String,
+        snap: &AsyncPasteSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let guard = {
+            let s = self.store.read(cx);
+            let ed = self.draft_input.read(cx);
+            AsyncPasteGuard {
+                seq_matches: self.plain_paste_seq == snap.seq,
+                logged_in: s.logged_in,
+                session_matches: s.session_gen == snap.sess_gen,
+                thread_matches: &s.active == &snap.active_tid,
+                app_locked: s.app_lock.locked(),
+                send_locked: s.is_active_group_send_locked(),
+                is_composing: ed.is_composing(),
+                window_active: window.is_window_active(),
+                input_focused: self.draft_input.focus_handle(cx).is_focused(window),
+                value_unchanged: &*ed.value() == snap.before_val.as_str(),
+                selection_unchanged: &ed.selected_range() == &snap.before_sel,
+            }
+        };
+        if !should_apply_async_paste(&guard) {
+            return;
+        }
+        self.draft_input.update(cx, |ed, cx| {
+            ed.replace(text, window, cx);
+        });
+    }
+
+    fn paste_plain_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).is_active_group_send_locked()
+            || self.draft_input.read(cx).is_composing()
+        {
+            return;
+        }
+        self.plain_paste_seq = self.plain_paste_seq.wrapping_add(1);
+        let seq = self.plain_paste_seq;
+        let (sess_gen, active_tid) = {
+            let s = self.store.read(cx);
+            (s.session_gen, s.active.clone())
+        };
+        let (before_val, before_sel) = {
+            let ed = self.draft_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let snap = AsyncPasteSnapshot {
+            seq,
+            sess_gen,
+            active_tid: active_tid.clone(),
+            before_val,
+            before_sel,
+        };
+        // Trên X11 không gọi đồng bộ clipboard GPUI trên UI thread (có thể treo):
+        // chỉ chụp fallback GPUI ở nền tảng khác / Wayland.
+        #[cfg(target_os = "linux")]
+        let gpui_fallback = if !crate::app::wayland_session() {
+            None
+        } else {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let gpui_fallback = cx.read_from_clipboard().and_then(|item| item.text());
+        cx.spawn_in(window, async move |weak_view, cx| {
+            let text_opt = crate::app::tokio_rt()
+                .spawn_blocking(move || {
+                    crate::app::read_clipboard_plain_text_blocking(gpui_fallback)
+                })
+                .await
+                .ok()
+                .flatten();
+            if let Some(text) = text_opt {
+                let _ = weak_view.update_in(cx, |this, window, cx| {
+                    this.apply_async_paste_text(text, &snap, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Fallback dán `Ctrl+V` trên Linux X11 (#258, CRIT-03): GPUI dispatch
+    /// action `Paste` TRƯỚC `capture_key_down` và `Textarea::on_paste` sẽ gọi
+    /// `read_from_clipboard()` đồng bộ tới 4 giây trên UI thread — nên chặn
+    /// `Paste` ngay trong `capture_action` của `composer-wrap`, dừng lan
+    /// truyền tại đây và đọc clipboard hoàn toàn ở nền (`spawn_blocking`):
+    /// media trước (đính kèm thẳng, không đọc lại clipboard lần 2), không có
+    /// media thì văn bản thuần với toàn bộ chốt snapshot của HIGH-09.
+    #[cfg(target_os = "linux")]
+    fn paste_from_clipboard_x11(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::app::wayland_session() {
+            return;
+        }
+        if self.store.read(cx).is_active_group_send_locked()
+            || self.draft_input.read(cx).is_composing()
+        {
+            return;
+        }
+        cx.stop_propagation();
+        self.plain_paste_seq = self.plain_paste_seq.wrapping_add(1);
+        let seq = self.plain_paste_seq;
+        let (sess_gen, active_tid) = {
+            let s = self.store.read(cx);
+            (s.session_gen, s.active.clone())
+        };
+        let (before_val, before_sel) = {
+            let ed = self.draft_input.read(cx);
+            (ed.value().to_string(), ed.selected_range())
+        };
+        let snap = AsyncPasteSnapshot {
+            seq,
+            sess_gen,
+            active_tid: active_tid.clone(),
+            before_val,
+            before_sel,
+        };
+        cx.spawn_in(window, async move |weak_view, cx| {
+            let media = crate::app::tokio_rt()
+                .spawn_blocking(crate::app::read_clipboard_media)
+                .await
+                .ok()
+                .flatten();
+            match media {
+                Some(paths) if !paths.is_empty() => {
+                    let _ = weak_view.update_in(cx, |this, _window, cx| {
+                        let valid = {
+                            let s = this.store.read(cx);
+                            s.logged_in
+                                && s.session_gen == sess_gen
+                                && s.active == active_tid
+                                && !s.is_active_group_send_locked()
+                                && !s.app_lock.locked()
+                        };
+                        if valid {
+                            chat_actions::queue_pending_files(this.store.clone(), paths, cx);
+                        }
+                    });
+                }
+                _ => {
+                    let text_opt = crate::app::tokio_rt()
+                        .spawn_blocking(move || {
+                            crate::app::read_clipboard_plain_text_blocking(None)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(text) = text_opt {
+                        let _ = weak_view.update_in(cx, |this, window, cx| {
+                            this.apply_async_paste_text(text, &snap, window, cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn apply_fmt_op(
@@ -1502,6 +1726,27 @@ impl ComposerView {
                 return;
             }
         }
+
+        if is_plain_text_paste_shortcut(
+            key,
+            mods.control,
+            mods.platform,
+            mods.alt,
+            mods.shift,
+            cfg!(target_os = "macos"),
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !ev.is_held {
+                self.paste_plain_text(window, cx);
+            }
+            return;
+        }
+
+        // Linux X11 (#258): Ctrl+V được chặn ở pha capture bằng
+        // `capture_action(Paste)` trên `composer-wrap` (xem
+        // `paste_from_clipboard_x11`) — nhánh phím thô ở đây không bao giờ
+        // tới lượt và tuyệt đối không gọi clipboard đồng bộ trên UI thread.
 
         if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
             window.prevent_default();
@@ -3368,6 +3613,18 @@ impl Render for ComposerView {
                 }
             }));
 
+        // CRIT-03: trên Linux X11 chặn action `Paste` ngay ở pha capture (trước
+        // `Textarea::on_paste` đồng bộ 4 giây) và đọc clipboard hoàn toàn ở nền.
+        // Wayland/macOS/Windows không đăng ký nên giữ nguyên luồng dán mặc định.
+        #[cfg(target_os = "linux")]
+        {
+            root = root.capture_action(cx.listener(
+                |this, _: &gpui_component::input::Paste, window, cx| {
+                    this.paste_from_clipboard_x11(window, cx);
+                },
+            ));
+        }
+
         // Gợi ý @mention trong nhóm (hỗ trợ cả @All + chọn nhanh bằng ↑↓ / Tab / Enter).
         if let Some((at_pos, _q, include_all, members)) = mention_ctx {
             root = root.child(self.render_mention_popup(
@@ -3823,6 +4080,84 @@ mod tests {
         assert!(should_apply_composer_tokens(&one, &shifted));
         let other = vec![(3usize..5usize, "pos-heart".to_string())];
         assert!(should_apply_composer_tokens(&one, &other));
+    }
+
+    #[test]
+    fn plain_text_paste_shortcut_matches_platform_combos() {
+        assert!(is_plain_text_paste_shortcut("v", true, false, false, true, false));
+        assert!(is_plain_text_paste_shortcut("V", true, false, false, true, false));
+        assert!(!is_plain_text_paste_shortcut("v", true, false, false, false, false));
+        assert!(!is_plain_text_paste_shortcut("v", true, false, true, true, false));
+        assert!(is_plain_text_paste_shortcut("v", false, true, false, true, true));
+        assert!(is_plain_text_paste_shortcut("v", true, false, false, true, true));
+        assert!(!is_plain_text_paste_shortcut("v", false, true, false, true, false));
+    }
+
+    #[test]
+    fn should_apply_async_paste_requires_all_guards() {
+        let ok = AsyncPasteGuard {
+            seq_matches: true,
+            logged_in: true,
+            session_matches: true,
+            thread_matches: true,
+            app_locked: false,
+            send_locked: false,
+            is_composing: false,
+            window_active: true,
+            input_focused: true,
+            value_unchanged: true,
+            selection_unchanged: true,
+        };
+        assert!(should_apply_async_paste(&ok));
+        // User gõ thêm / di chuyển con trỏ trong lúc chờ clipboard nền.
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            value_unchanged: false,
+            ..ok
+        }));
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            selection_unchanged: false,
+            ..ok
+        }));
+        // Đổi hội thoại / đổi tài khoản / đăng xuất.
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            thread_matches: false,
+            ..ok
+        }));
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            session_matches: false,
+            ..ok
+        }));
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            logged_in: false,
+            ..ok
+        }));
+        // App Lock khoá, gửi tin đang khoa, IME đang compose.
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            app_locked: true,
+            ..ok
+        }));
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            send_locked: true,
+            ..ok
+        }));
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            is_composing: true,
+            ..ok
+        }));
+        // Mất focus khỏi ô soạn / cửa sổ không active (Ctrl+F tìm kiếm...).
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            input_focused: false,
+            ..ok
+        }));
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            window_active: false,
+            ..ok
+        }));
+        // Bấm dán lần 2: kết quả của lần dán cũ (seq cũ) bị loại.
+        assert!(!should_apply_async_paste(&AsyncPasteGuard {
+            seq_matches: false,
+            ..ok
+        }));
     }
 
     #[test]
