@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use zalo_core::api;
-use zalo_core::call::events::parse_voip_events;
+use zalo_core::call::events::{parse_voip_events, VoipEvent};
 use zalo_core::call::relay::{InitParams, RelayClient};
 use zalo_core::call::rtp::{PT_H264, PT_H264_PARAM, PT_HEVC, PT_HEVC_PARAM, PT_OPUS};
 use zalo_core::call::session::parse_request_call_response;
@@ -469,6 +469,9 @@ pub async fn resolve_own_short_uid(core: &AppCore) -> u32 {
     if let Some(uid) = cached_short_uid(core) {
         return uid;
     }
+    // MED-02: chụp guard trước HTTP; đổi tài khoản giữa chừng thì không ghi
+    // `short_uid` của phiên cũ vào phiên mới sau `.await`.
+    let guard = core.session_guard();
     let Ok(parts) = core.session_parts() else {
         return 0;
     };
@@ -498,6 +501,9 @@ pub async fn resolve_own_short_uid(core: &AppCore) -> u32 {
         })
         .filter(|&n| n > 0 && n <= u32::MAX as u64)
         .unwrap_or(0) as u32;
+    if !core.check_session_guard(&guard) {
+        return 0;
+    }
     if uid != 0 {
         save_short_uid(core, uid);
     }
@@ -852,17 +858,47 @@ async fn send_share_screen(
 // Sự kiện WS
 // ---------------------------------------------------------------------------
 
+fn is_self_call_event(ev: &VoipEvent, own_uid: &str, own_short: u32) -> bool {
+    // MED-02: trim khoảng trắng quanh id; `uidFrom == "0"` là tín hiệu tự gửi
+    // của Zalo; khi `own_short == 0` (cold start) vẫn nhận diện qua `own_uid`.
+    let uid_from = ev.uid_from.trim();
+    let uid_n = ev.uid_n.trim();
+    let own_uid = own_uid.trim();
+    uid_from == "0"
+        || (!own_uid.is_empty() && (uid_n == own_uid || uid_from == own_uid))
+        || (own_short != 0 && uid_from.parse::<u32>().ok() == Some(own_short))
+}
+
+fn starts_incoming_call(
+    ev: &VoipEvent,
+    own_uid: &str,
+    own_short: u32,
+    current_call_id: Option<u64>,
+    cid: u64,
+) -> bool {
+    ev.act == "request"
+        && current_call_id != Some(cid)
+        && !is_self_call_event(ev, own_uid, own_short)
+}
+
 /// Gọi từ listener realtime cho mỗi event: chuyển tiếp cho cuộc đang chạy,
-/// và dựng `IncomingCall` khi có `request`/`ring_ring`.
+/// và dựng `IncomingCall` khi có `request` từ người khác.
 pub fn handle_ws_event(core: &AppCore, v: &Value) {
     let mgr = core.call.clone();
     if let Some(tx) = mgr.event_tx.lock().ok().and_then(|g| g.clone()) {
         let _ = tx.send(v.clone());
     }
+    // MED-02: parse trước mọi truy vấn SQLite — 99.9% frame chat/reaction/
+    // receipt không chứa VoIP event, không được khoá `read_conn` vô ích.
+    let events = parse_voip_events(v);
+    if events.is_empty() {
+        return;
+    }
     let Some(snap) = snapshot(core).ok() else {
         return;
     };
-    for ev in parse_voip_events(v) {
+    let own_short = cached_short_uid(core).unwrap_or(0);
+    for ev in events {
         log(
             core,
             format!(
@@ -870,17 +906,19 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                 ev.act, ev.call_id, ev.uid_from, ev.uid_n
             ),
         );
+        let self_event = is_self_call_event(&ev, &snap.uid, own_short);
         let recv_id = extract_short_uid_recursive(
             &ev.data,
             &["uidTo", "receiverId", "calleeId", "toId"],
         );
-        if recv_id != 0 {
+        if recv_id != 0 && !self_event {
             save_short_uid(core, recv_id);
         }
         let Some(cid) = ev.call_id.as_deref().and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        if mgr.call_id() == Some(cid) {
+        let current_call_id = mgr.call_id();
+        if current_call_id == Some(cid) {
             continue;
         }
         match ev.act.as_str() {
@@ -891,7 +929,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                 }
             }
             "answer" => {
-                if mgr.incoming().map(|i| i.call_id) == Some(cid) && mgr.call_id() != Some(cid) {
+                if mgr.incoming().map(|i| i.call_id) == Some(cid) {
                     mgr.clear_incoming(cid);
                     emit(
                         core,
@@ -899,7 +937,9 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                     );
                 }
             }
-            "request" | "ring_ring" => {
+            "request"
+                if starts_incoming_call(&ev, &snap.uid, own_short, current_call_id, cid) =>
+            {
                 let already = mgr.incoming().filter(|i| i.call_id == cid);
                 let was_ringing = already.is_some();
                 let video = event_is_video(&ev.params) || event_is_video(&ev.data)
@@ -1122,7 +1162,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                 } else {
                     log(
                         core,
-                        format!("callee cập nhật session cho cuộc {cid} (ring_ring → request)"),
+                        format!("callee cập nhật session cho cuộc {cid}"),
                     );
                 }
             }
@@ -3725,6 +3765,66 @@ async fn media_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_peer_request_starts_incoming_call() {
+        let ev = |act: &str, from: &str, n: &str| VoipEvent {
+            act: act.into(),
+            call_id: Some("555".into()),
+            uid_from: from.into(),
+            uid_n: n.into(),
+            data: json!({}),
+            params: json!({}),
+        };
+        let own_uid = "1860000000000000001";
+        let own_short = 177000001;
+        let request_peer = ev("request", "138782309", "4081300272655315021");
+        assert!(starts_incoming_call(&request_peer, own_uid, own_short, None, 555));
+        assert!(!starts_incoming_call(&request_peer, own_uid, own_short, Some(555), 555));
+        let ring_ring_peer = ev("ring_ring", "138782309", "4081300272655315021");
+        assert!(!starts_incoming_call(&ring_ring_peer, own_uid, own_short, None, 555));
+        let own_request_long = ev("request", "177000001", own_uid);
+        assert!(!starts_incoming_call(&own_request_long, own_uid, own_short, None, 555));
+        let own_request_short = ev("request", "177000001", "");
+        assert!(!starts_incoming_call(&own_request_short, own_uid, own_short, None, 555));
+    }
+
+    #[test]
+    fn is_self_call_event_covers_zero_from_own_uid_and_whitespace() {
+        let ev = |act: &str, from: &str, n: &str| VoipEvent {
+            act: act.into(),
+            call_id: Some("555".into()),
+            uid_from: from.into(),
+            uid_n: n.into(),
+            data: json!({}),
+            params: json!({}),
+        };
+        let own_uid = "1860000000000000001";
+        // `uidFrom == "0"` là tín hiệu tự gửi, kể cả khi chưa biết own_short.
+        assert!(is_self_call_event(&ev("request", "0", "4081300272655315021"), own_uid, 0));
+        assert!(is_self_call_event(&ev("request", " 0 ", ""), own_uid, 177000001));
+        // `own_short == 0` (cold start): nhận diện qua own_uid ở cả hai trường.
+        assert!(is_self_call_event(&ev("request", own_uid, ""), own_uid, 0));
+        assert!(is_self_call_event(&ev("request", "", own_uid), own_uid, 0));
+        // Khoảng trắng quanh id vẫn nhận diện đúng.
+        assert!(is_self_call_event(
+            &ev("request", " 138782309 ", " 4081300272655315021 "),
+            " 4081300272655315021 ",
+            0
+        ));
+        assert!(is_self_call_event(
+            &ev("request", " 177000001", ""),
+            own_uid,
+            177000001
+        ));
+        // Người khác thật sự không phải self; `request` của peer khởi tạo cuộc
+        // đến còn `ring_ring` thì không (pattern cũ là mã chết).
+        let peer = ev("request", "138782309", "4081300272655315021");
+        assert!(!is_self_call_event(&peer, own_uid, 177000001));
+        assert!(starts_incoming_call(&peer, own_uid, 177000001, None, 555));
+        let ring = ev("ring_ring", "138782309", "4081300272655315021");
+        assert!(!starts_incoming_call(&ring, own_uid, 177000001, None, 555));
+    }
 
     #[test]
     fn extract_short_uid_handles_string_and_nested_params() {

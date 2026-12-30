@@ -21,7 +21,7 @@ use crate::chat::{
     decode_action_text, deleted_ids_from_content, media_label, parse_jsonish,
     recalled_ids_from_content, should_decode_text,
 };
-use crate::core::AppCore;
+use crate::core::{AppCore, SessionGuard};
 
 const MIN_BACKOFF_SECS: u64 = 2;
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -102,6 +102,10 @@ fn build_urls(zpw_ws: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn live_context_valid(core: &AppCore, generation: u64, guard: &SessionGuard) -> bool {
+    core.current_live_generation() == generation && core.check_session_guard(guard)
+}
+
 async fn run(core: Arc<AppCore>, generation: u64) {
     let mut backoff = MIN_BACKOFF_SECS;
     let mut had_prior_disconnect = false;
@@ -114,6 +118,10 @@ async fn run(core: Arc<AppCore>, generation: u64) {
             eprintln!("[live] chưa có phiên/cookies/zpw_ws; dừng listener");
             return;
         };
+        let guard = core.session_guard_for_uid(session.uid.clone());
+        if !live_context_valid(&core, generation, &guard) {
+            return;
+        }
         let urls = build_urls(&session.zpw_ws);
         if urls.is_empty() {
             return;
@@ -121,17 +129,24 @@ async fn run(core: Arc<AppCore>, generation: u64) {
 
         let mut connected_in_round = false;
         for url in urls {
-            if core.current_live_generation() != generation {
+            if !live_context_valid(&core, generation, &guard) {
                 return;
             }
-            match WsConnection::connect(&url, &session.cookies, PC_USER_AGENT).await {
+            let connected = WsConnection::connect(&url, &session.cookies, PC_USER_AGENT).await;
+            if !live_context_valid(&core, generation, &guard) {
+                return;
+            }
+            match connected {
                 Ok(mut conn) => {
                     connected_in_round = true;
                     eprintln!("[live] WS đã kết nối");
                     // Làm ấm `short_uid` sớm để cuộc gọi 1-1 / nhóm đầu tiên không bao giờ bị our_short=0.
                     let core_uid = core.clone();
+                    let guard_uid = guard.clone();
                     tokio::spawn(async move {
-                        let _ = crate::call_engine::resolve_own_short_uid(&core_uid).await;
+                        if live_context_valid(&core_uid, generation, &guard_uid) {
+                            let _ = crate::call_engine::resolve_own_short_uid(&core_uid).await;
+                        }
                     });
                     let is_reconnect = had_prior_disconnect || consecutive_failures > 0;
                     let outcome = session_loop(
@@ -139,6 +154,7 @@ async fn run(core: Arc<AppCore>, generation: u64) {
                         &mut conn,
                         &session.uid,
                         generation,
+                        &guard,
                         is_reconnect,
                     )
                     .await;
@@ -169,10 +185,14 @@ async fn run(core: Arc<AppCore>, generation: u64) {
         }
 
         if consecutive_failures >= MAX_CONSECUTIVE_WS_FAILURES_BEFORE_VALIDATE {
-            if core.current_live_generation() != generation {
+            if !live_context_valid(&core, generation, &guard) {
                 return;
             }
-            if matches!(core.validate_session().await, Some(false)) {
+            let verdict = core.validate_session().await;
+            if !live_context_valid(&core, generation, &guard) {
+                return;
+            }
+            if verdict == Some(false) {
                 eprintln!(
                     "[live] phiên đã hết hạn (401/403/600) sau {consecutive_failures} lần lỗi WS -> force_logout"
                 );
@@ -182,7 +202,7 @@ async fn run(core: Arc<AppCore>, generation: u64) {
             consecutive_failures = 0;
         }
 
-        if !sleep_backoff(&core, generation, backoff).await {
+        if !sleep_backoff(&core, generation, &guard, backoff).await {
             return;
         }
         backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
@@ -208,13 +228,48 @@ fn wall_clock_jumped_from_sleep(
         })
 }
 
+trait LiveTransport: Send {
+    fn send_cmd<'a>(
+        &'a mut self,
+        cmd: u16,
+        sub: u8,
+        body: &'a str,
+    ) -> impl std::future::Future<Output = zalo_core::error::Result<()>> + Send + 'a;
+
+    fn send_ping(
+        &mut self,
+    ) -> impl std::future::Future<Output = zalo_core::error::Result<()>> + Send;
+
+    fn next_poll(
+        &mut self,
+    ) -> impl std::future::Future<Output = zalo_core::error::Result<WsPoll>> + Send;
+}
+
+impl LiveTransport for WsConnection {
+    async fn send_cmd(&mut self, cmd: u16, sub: u8, body: &str) -> zalo_core::error::Result<()> {
+        WsConnection::send_cmd(self, cmd, sub, body).await
+    }
+
+    async fn send_ping(&mut self) -> zalo_core::error::Result<()> {
+        WsConnection::send_ping(self).await
+    }
+
+    async fn next_poll(&mut self) -> zalo_core::error::Result<WsPoll> {
+        WsConnection::next_poll(self).await
+    }
+}
+
 async fn session_loop(
     core: &AppCore,
-    conn: &mut WsConnection,
+    conn: &mut impl LiveTransport,
     me_uid: &str,
     generation: u64,
+    guard: &SessionGuard,
     is_reconnect: bool,
 ) -> Outcome {
+    if !live_context_valid(core, generation, guard) {
+        return Outcome::Stopped;
+    }
     let mut opened = false;
     let mut nreq = 0u32;
     let mut pending_queues: std::collections::HashMap<String, QueueReq> =
@@ -228,13 +283,15 @@ async fn session_loop(
     let mut last_tick = Instant::now();
     let mut hb_interval = Duration::from_secs(ZALO_HEARTBEAT_SECS);
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    core.set_ws_out(cmd_tx);
+    if !core.set_ws_out_for_live(generation, cmd_tx) {
+        return Outcome::Stopped;
+    }
     let outcome = loop {
         let gen_poll = tokio::time::sleep(GEN_POLL);
         tokio::pin!(gen_poll);
         tokio::select! {
             _ = &mut gen_poll => {
-                if core.current_live_generation() != generation {
+                if !live_context_valid(core, generation, guard) {
                     break Outcome::Stopped;
                 }
                 let now_wall = SystemTime::now();
@@ -281,6 +338,9 @@ async fn session_loop(
                 }
             }
             cmd = cmd_rx.recv(), if cmd_open => {
+                if !live_context_valid(core, generation, guard) {
+                    break Outcome::Stopped;
+                }
                 match cmd {
                     Some((cmd, sub, body)) => {
                         // Lệnh từ UI (vd. requestOldReactions, requestOldMessages): nếu là lệnh
@@ -299,6 +359,11 @@ async fn session_loop(
                 }
             }
             next = conn.next_poll() => {
+                // Frame đến sau logout/switch có thể thắng nhịp GEN_POLL.
+                // Kiểm tra lại trước khi ghi DB, emit hay force_logout.
+                if !live_context_valid(core, generation, guard) {
+                    break Outcome::Stopped;
+                }
                 last_wall = SystemTime::now();
                 last_tick = Instant::now();
                 match next {
@@ -315,30 +380,48 @@ async fn session_loop(
                             core.force_logout();
                             break Outcome::Expired;
                         }
-                        if !opened && v.pointer("/data/qCmds").is_some() {
+                        if !opened
+                            && ["/data/qCmds", "/data/ctrl_qCmds"].iter()
+                                .any(|path| v.pointer(path).is_some_and(Value::is_array))
+                        {
                             opened = true;
                             if let Some(secs) = server_heartbeat_secs(&v) {
                                 hb_interval = Duration::from_secs(secs);
                             }
                             last_hb_sent = Instant::now();
-                            open_queues(core, conn, &v, &mut nreq, &mut pending_queues).await;
+                            if let Err(outcome) = open_queues(
+                                core, conn, &v, &mut nreq, &mut pending_queues,
+                                generation, guard, is_reconnect,
+                            ).await {
+                                break outcome;
+                            }
+                            if !live_context_valid(core, generation, guard) {
+                                break Outcome::Stopped;
+                            }
                             if is_reconnect {
                                 core.emit("chat-event", json!({ "type": "ws_reconnected" }));
                             }
                         }
-                        if let Some((qcmd, qsub, qbody)) =
-                            next_queue_page(&mut pending_queues, &v, &mut nreq)
-                        {
-                            if let Err(e) = conn.send_cmd(qcmd, qsub, &qbody).await {
-                                eprintln!(
-                                    "[live] kéo trang tiếp queue cmd={qcmd} sub={qsub} lỗi: {e}"
-                                );
-                            }
-                        }
+                        let next_page = next_queue_page(&mut pending_queues, &v, &mut nreq);
+                        // Lưu trang đã nhận trước khi gửi trang tiếp: nếu write
+                        // lỗi vẫn giữ tin đã lưu và replay sau reconnect khử trùng.
                         dispatch_chat(core, me_uid, &v);
                         crate::sync::handle_ws_event(core, &v);
                         crate::call_engine::handle_ws_event(core, &v);
                         crate::group_engine::handle_ws_event(core, &v);
+                        if let Some((qcmd, qsub, qbody)) = next_page {
+                            if !live_context_valid(core, generation, guard) {
+                                break Outcome::Stopped;
+                            }
+                            if let Err(e) = conn.send_cmd(qcmd, qsub, &qbody).await {
+                                eprintln!(
+                                    "[live] kéo trang tiếp queue cmd={qcmd} sub={qsub} lỗi: {e} -> tự kết nối lại"
+                                );
+                                // Handshake chưa đủ để coi lần nối này là khoẻ:
+                                // giữ backoff tăng dần nếu việc kéo queue liên tiếp lỗi.
+                                break Outcome::Closed { received: false };
+                            }
+                        }
                     }
                     Ok(WsPoll::Closed) => {
                         eprintln!("[live] WS đóng kết nối -> sẽ tự kết nối lại");
@@ -352,9 +435,7 @@ async fn session_loop(
             }
         }
     };
-    if core.current_live_generation() == generation {
-        core.clear_ws_out();
-    }
+    core.clear_ws_out_for_live(generation);
     outcome
 }
 
@@ -484,11 +565,17 @@ fn register_pending_queue(
 /// Mở các queue server yêu cầu (`qCmds`/`ctrl_qCmds`) để nhận push realtime.
 async fn open_queues(
     core: &AppCore,
-    conn: &mut WsConnection,
+    conn: &mut impl LiveTransport,
     v: &Value,
     nreq: &mut u32,
     pending: &mut std::collections::HashMap<String, QueueReq>,
-) {
+    generation: u64,
+    guard: &SessionGuard,
+    is_reconnect: bool,
+) -> Result<(), Outcome> {
+    if !live_context_valid(core, generation, guard) {
+        return Err(Outcome::Stopped);
+    }
     let mut list: Vec<(u16, u8, String)> = Vec::new();
     let mut oa_queues: Vec<(u16, u8)> = Vec::new();
     for key in ["/data/qCmds", "/data/ctrl_qCmds"] {
@@ -501,7 +588,7 @@ async fn open_queues(
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
-                if cmd != 0 {
+                if cmd != 0 && !list.iter().any(|(c, s, _)| (*c, *s) == (cmd, sub)) {
                     list.push((cmd, sub, name));
                     if (512..=529).contains(&cmd) && !oa_queues.contains(&(cmd, sub)) {
                         oa_queues.push((cmd, sub));
@@ -511,6 +598,17 @@ async fn open_queues(
         }
     }
     core.set_oa_ws_queues(oa_queues);
+    if is_reconnect {
+        // Cùng queue silent sync đã hỗ trợ ở request_old_messages; kéo một
+        // lần sau reconnect kể cả khi handshake chỉ liệt kê queue realtime.
+        // Không dựa vào tin ngọn/preload (tip có thể đã về trước và che gap).
+        for (is_group, name) in [(false, "offline_1on1"), (true, "offline_group")] {
+            let cmd = crate::core::old_message_cmd(is_group);
+            if !list.iter().any(|(c, _, _)| *c == cmd) {
+                list.push((cmd, 1, name.to_string()));
+            }
+        }
+    }
     // Đảm bảo luôn chủ động mở hàng đợi cảm xúc lịch sử 1-1 (610) & nhóm (611)
     // kể cả khi handshake `qCmds` bỏ sót, đồng thời ghép lại sổ cái `reaction_actions`
     // sang `messages.reactions` trên luồng nền cho các DB đã đồng bộ sẵn trước đó.
@@ -520,21 +618,10 @@ async fn open_queues(
     if !list.iter().any(|(c, _, _)| *c == 611) {
         list.push((611, 1, "old_react_group".to_string()));
     }
-    {
-        let core_bf = core.clone();
-        let guard_bf = core.session_guard();
-        tokio::spawn(async move {
-            let db_bf = core_bf.db.clone();
-            let fixed = tokio::task::spawn_blocking(move || db_bf.backfill_reactions_from_ledger())
-                .await
-                .unwrap_or(0);
-            if fixed > 0 && core_bf.check_session_guard(&guard_bf) {
-                eprintln!("[live] hồi phục cảm xúc từ sổ cái cho {fixed} tin nhắn");
-                core_bf.emit("sync-postprocess-done", json!({}));
-            }
-        });
-    }
     for (cmd, sub, name) in list {
+        if !live_context_valid(core, generation, guard) {
+            return Err(Outcome::Stopped);
+        }
         let req_id = format!("req_{}", *nreq);
         *nreq += 1;
         // Lần kéo đầu tiên của các hàng đợi offline (510/511, 513/516/518...) dùng `lastId: 1`;
@@ -564,21 +651,51 @@ async fn open_queues(
             pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
             pending.insert(req_id, req);
         }
-        match conn.send_cmd(cmd, sub, &body.to_string()).await {
-            Ok(()) => {
-                if (510..=529).contains(&cmd) {
-                    core.note_old_msg_requested(cmd);
-                }
-                eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}");
-            }
-            Err(e) => eprintln!("[live] mở queue {name} lỗi: {e}"),
+        let sent = conn.send_cmd(cmd, sub, &body.to_string()).await;
+        if !live_context_valid(core, generation, guard) {
+            return Err(Outcome::Stopped);
         }
+        if let Err(e) = sent {
+            eprintln!("[live] mở queue {name} lỗi: {e} -> tự kết nối lại");
+            return Err(Outcome::Closed { received: false });
+        }
+        if (510..=529).contains(&cmd) {
+            core.note_old_msg_requested(cmd);
+        }
+        eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}");
+    }
+    // Bảo trì cục bộ sau khi mở queue thành công; tác vụ bị hoãn
+    // không còn được phép đụng DB mới nếu phiên đã đổi.
+    {
+        let core_bf = core.clone();
+        let guard_bf = guard.clone();
+        tokio::spawn(async move {
+            let worker_core = core_bf.clone();
+            let worker_guard = guard_bf.clone();
+            let fixed = tokio::task::spawn_blocking(move || {
+                if live_context_valid(&worker_core, generation, &worker_guard) {
+                    worker_core.db.backfill_reactions_from_ledger()
+                } else {
+                    0
+                }
+            })
+            .await
+            .unwrap_or(0);
+            if fixed > 0 && live_context_valid(&core_bf, generation, &guard_bf) {
+                eprintln!("[live] hồi phục cảm xúc từ sổ cái cho {fixed} tin nhắn");
+                core_bf.emit("sync-postprocess-done", json!({}));
+            }
+        });
     }
     // Giải phóng ngay các `syncId` mồ côi còn sót từ lần bị kill/crash trước đó (không chặn Tokio worker).
     let core_orphan = core.clone();
+    let guard_orphan = guard.clone();
     drop(tokio::task::spawn_blocking(move || {
-        crate::sync::release_orphaned_sync_ids(&core_orphan);
+        if live_context_valid(&core_orphan, generation, &guard_orphan) {
+            crate::sync::release_orphaned_sync_ids(&core_orphan);
+        }
     }));
+    Ok(())
 }
 
 /// Kiểm tra phản hồi queue WS có `more: 1/true` + `lastActionId` mới hay không; nếu có,
@@ -728,6 +845,40 @@ enum MsgBucket {
     Page,
 }
 
+/// cmd 521/subCmd 0 là push tin nhóm live (groupMsgs), không phải queue 511.
+/// Giữ cách xử lý replay cũ nếu frame vẫn mang dấu hiệu phản hồi phân trang.
+fn is_live_group_message_frame(ws_cmd: u64, v: &Value, data: &Value) -> bool {
+    if ws_cmd != 521 || v.get("subCmd").and_then(Value::as_u64) != Some(0) {
+        return false;
+    }
+    let queue_request = [
+        data.get("req_id"),
+        data.get("reqId"),
+        v.get("req_id"),
+        v.get("reqId"),
+    ]
+    .into_iter()
+    .any(|id| !id_str(id).trim().is_empty());
+    let queue_status = data
+        .get("queueStatus")
+        .and_then(Value::as_object)
+        .is_some_and(|q| !q.is_empty());
+    let more = match data.get("more") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        // MED-11: `"true"` không phân biệt hoa thường (`"TRUE"` vẫn là paging).
+        Some(Value::String(s)) => s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    // Trang cuối cũng có thể có more=0 và lastActionId nhưng thiếu reqId.
+    // MED-11: `lastActionId == "0"` là "chưa có mốc phân trang", không tính paging.
+    let last_action_trimmed = id_str(data.get("lastActionId"));
+    let last_action_id = last_action_trimmed.trim();
+    let paged = more
+        || (data.get("more").is_some() && !last_action_id.is_empty() && last_action_id != "0");
+    !(queue_request || queue_status || paged)
+}
+
 /// Chuyển push WS thành sự kiện chat (tin mới, đã giao, đã xem, đang nhập).
 fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     // Debug push thô: ZALUX_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
@@ -819,6 +970,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
 
     // Sự kiện thay đổi bạn bè realtime qua WS (cmd 617 / controls friend_add / friend_accept / friend_remove).
     let ws_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0);
+    let live_group_frame = is_live_group_message_frame(ws_cmd, v, data);
     if ws_cmd == 617 {
         core.emit("friends-changed", json!({ "source": "ws_617" }));
     }
@@ -1555,10 +1707,11 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             if !inserted {
                 continue;
             }
-            // Hàng đợi offline (1-1 `510`, nhóm `511`, OA `512..=529`): tin
-            // replay lúc khởi động đã được xử lý ở thiết bị khác — UI không
-            // được bắn desktop notification/âm báo cho các tin này (#197).
-            let is_offline_replay = (510..=529).contains(&ws_cmd);
+            // Hàng đợi offline (1-1 510, nhóm 511, OA/biến thể 512..=529):
+            // không bắn desktop notification/âm báo khi replay (#197).
+            // Ngoại lệ: groupMsgs trong push live 521/0 (#264), không phải queue.
+            let is_offline_replay = (510..=529).contains(&ws_cmd)
+                && !(live_group_frame && force_group);
             let unread_bumped = if !mine {
                 // Tin chưa đọc cục bộ: tăng bộ đếm registry (tin sau mốc đọc
                 // mới tính — `bump_unread` tự guard theo `last_seen_ts`), để
@@ -2489,11 +2642,12 @@ fn extract_quoted(raw: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Ngủ backoff nhưng dừng sớm khi generation đổi (logout/login mới).
-async fn sleep_backoff(core: &AppCore, generation: u64, secs: u64) -> bool {
+/// Ngủ backoff nhưng dừng sớm khi generation đổi (logout/login mới) hoặc
+/// phiên bị thay thế giữa chừng (MED-11: kiểm tra cả `SessionGuard`).
+async fn sleep_backoff(core: &AppCore, generation: u64, guard: &SessionGuard, secs: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        if core.current_live_generation() != generation {
+        if !live_context_valid(core, generation, guard) {
             return false;
         }
         let now = Instant::now();
@@ -2587,6 +2741,395 @@ mod tests {
         let core = AppCore::new(dir.0.clone(), tx).expect("AppCore::new");
         core.ctx.lock().unwrap().uid = Some("me1".into());
         (core, rx, dir)
+    }
+
+    type QueueScript = Box<
+        dyn FnMut(
+                u16,
+                u8,
+                &Value,
+                &mut std::collections::VecDeque<WsPoll>,
+            ) -> zalo_core::error::Result<()>
+            + Send,
+    >;
+
+    // Endpoint fake: chỉ trả các trang lịch sử khi session_loop thực sự yêu
+    // cầu queue; không mở mạng, không cần tài khoản/cookie thật.
+    struct FakeTransport {
+        frames: std::collections::VecDeque<WsPoll>,
+        sent: Vec<(u16, u8, Value)>,
+        on_send: QueueScript,
+        before_read: Option<Box<dyn FnOnce() + Send>>,
+        reads: usize,
+    }
+
+    impl FakeTransport {
+        fn new(
+            frames: Vec<Value>,
+            on_send: impl FnMut(
+                u16,
+                u8,
+                &Value,
+                &mut std::collections::VecDeque<WsPoll>,
+            ) -> zalo_core::error::Result<()>
+            + Send
+            + 'static,
+        ) -> Self {
+            Self {
+                frames: frames.into_iter().map(WsPoll::Event).collect(),
+                sent: Vec::new(),
+                on_send: Box::new(on_send),
+                before_read: None,
+                reads: 0,
+            }
+        }
+
+        fn requests_for(&self, cmd: u16) -> Vec<&Value> {
+            self.sent
+                .iter()
+                .filter(|(c, _, _)| *c == cmd)
+                .map(|(_, _, body)| body)
+                .collect()
+        }
+    }
+
+    impl LiveTransport for FakeTransport {
+        async fn send_cmd(
+            &mut self,
+            cmd: u16,
+            sub: u8,
+            body: &str,
+        ) -> zalo_core::error::Result<()> {
+            let body: Value = serde_json::from_str(body)?;
+            self.sent.push((cmd, sub, body.clone()));
+            (self.on_send)(cmd, sub, &body, &mut self.frames)
+        }
+
+        async fn send_ping(&mut self) -> zalo_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn next_poll(&mut self) -> zalo_core::error::Result<WsPoll> {
+            self.reads += 1;
+            if let Some(action) = self.before_read.take() {
+                action();
+            }
+            Ok(self.frames.pop_front().unwrap_or(WsPoll::Closed))
+        }
+    }
+
+    fn fake_handshake(queues: &[(u16, u8)]) -> Value {
+        json!({
+            "data": {
+                "qCmds": queues.iter().map(|(cmd, sub)| {
+                    json!({"cmd": cmd, "subCmd": sub})
+                }).collect::<Vec<_>>()
+            }
+        })
+    }
+
+    fn fake_message(id: &str, ts: i64, group: bool) -> Value {
+        json!({
+            "uidFrom": "peer1",
+            "idTo": if group { "group1" } else { "me1" },
+            "msgKey": if group { "group/group1" } else { "oneone/peer1" },
+            "msgType": "webchat",
+            "content": format!("Synthetic {id}"),
+            "ts": ts.to_string(),
+            "msgId": id,
+            "dName": "Test sender"
+        })
+    }
+
+    fn fake_page(cmd: u16, req: &Value, msgs: Vec<Value>, more: bool) -> Value {
+        let key = if cmd == 511 { "groupMsgs" } else { "msgs" };
+        let mut data = json!({
+            "reqId": req["reqId"],
+            "more": more,
+            "lastActionId": "cursor-2"
+        });
+        data[key] = json!(msgs);
+        json!({"cmd": cmd, "subCmd": 1, "data": data})
+    }
+
+    fn push_gap_on_request(
+        cmd: u16,
+        _sub: u8,
+        req: &Value,
+        frames: &mut std::collections::VecDeque<WsPoll>,
+    ) -> zalo_core::error::Result<()> {
+        if matches!(cmd, 510 | 511) && req["first"] == true {
+            assert_eq!(req["lastId"], 1);
+            // Tin đầu đã nằm trong DB, hai tin đến khi offline chưa có.
+            let group = cmd == 511;
+            frames.push_back(WsPoll::Event(fake_page(
+                cmd,
+                req,
+                vec![
+                    fake_message("already-cached", 1_700_000_000_000, group),
+                    fake_message("missed-1", 1_700_000_001_000, group),
+                    fake_message("missed-2", 1_700_000_002_000, group),
+                ],
+                false,
+            )));
+        }
+        Ok(())
+    }
+
+    fn seed_pre_disconnect(core: &AppCore) {
+        for (cmd, group) in [(510, false), (511, true)] {
+            dispatch_chat(
+                core,
+                "me1",
+                &fake_page(
+                    cmd,
+                    &json!({}),
+                    vec![fake_message("already-cached", 1_700_000_000_000, group)],
+                    false,
+                ),
+            );
+        }
+    }
+
+    async fn run_fake_session(
+        core: &AppCore,
+        conn: &mut FakeTransport,
+        generation: u64,
+        is_reconnect: bool,
+    ) -> Outcome {
+        let guard = core.session_guard_for_uid("me1".into());
+        session_loop(core, conn, "me1", generation, &guard, is_reconnect).await
+    }
+
+    #[tokio::test]
+    async fn reconnect_recovers_missing_direct_and_group_queues() {
+        let (core, mut rx, _dir) = core_with_events();
+        seed_pre_disconnect(&core);
+        while rx.try_recv().is_ok() {}
+        let generation = core.begin_live().unwrap();
+        // Máy chủ quảng cáo queue realtime, không quảng cáo 510/511. Khi
+        // client yêu cầu 510/511 đã hỗ trợ từ trước, fake trả backlog.
+        let mut conn = FakeTransport::new(vec![fake_handshake(&[(501, 1)])], push_gap_on_request);
+        assert!(matches!(
+            run_fake_session(&core, &mut conn, generation, true).await,
+            Outcome::Closed { received: true }
+        ));
+        assert_eq!(conn.requests_for(510).len(), 1, "reconnect thiếu pull 1-1");
+        assert_eq!(conn.requests_for(511).len(), 1, "reconnect thiếu pull nhóm");
+        for tid in ["peer1", "group1"] {
+            let history = core.db.history(tid, None, None, 10).unwrap();
+            assert_eq!(history.len(), 3, "phải đủ tin, không trùng: {tid}");
+        }
+        let mut replay_count = 0;
+        while let Ok((event, payload)) = rx.try_recv() {
+            if event == "chat-event" && payload["type"] == "message" {
+                assert_eq!(payload["replay"], true, "không thông báo lại tin cũ");
+                replay_count += 1;
+            }
+        }
+        assert_eq!(replay_count, 4);
+    }
+
+    #[tokio::test]
+    async fn reconnect_does_not_duplicate_advertised_queues() {
+        let (core, _, _dir) = core_with_events();
+        seed_pre_disconnect(&core);
+        let generation = core.begin_live().unwrap();
+        let mut handshake = fake_handshake(&[(510, 1), (511, 1)]);
+        // Một queue có thể xuất hiện cả hai danh sách; không gửi lại.
+        handshake["data"]["ctrl_qCmds"] = json!([{"cmd":510, "subCmd":1}]);
+        let mut conn = FakeTransport::new(vec![handshake], push_gap_on_request);
+        run_fake_session(&core, &mut conn, generation, true).await;
+        assert_eq!(conn.requests_for(510).len(), 1);
+        assert_eq!(conn.requests_for(511).len(), 1);
+        for tid in ["peer1", "group1"] {
+            assert_eq!(core.db.history(tid, None, None, 10).unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_ctrl_only_handshake_uses_existing_silent_replay() {
+        let (core, _, _dir) = core_with_events();
+        seed_pre_disconnect(&core);
+        let generation = core.begin_live().unwrap();
+        let mut conn = FakeTransport::new(
+            vec![json!({"data":{"ctrl_qCmds":[{"cmd":501,"subCmd":1}]}})],
+            push_gap_on_request,
+        );
+        run_fake_session(&core, &mut conn, generation, true).await;
+        assert_eq!(conn.requests_for(510).len(), 1);
+        assert_eq!(conn.requests_for(511).len(), 1);
+        for tid in ["peer1", "group1"] {
+            assert_eq!(core.db.history(tid, None, None, 10).unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_first_connection_without_advertised_message_queues_unchanged() {
+        let (core, mut rx, _dir) = core_with_events();
+        let generation = core.begin_live().unwrap();
+        let mut conn = FakeTransport::new(vec![fake_handshake(&[(501, 1)])], push_gap_on_request);
+        run_fake_session(&core, &mut conn, generation, false).await;
+        assert!(conn.requests_for(510).is_empty());
+        assert!(conn.requests_for(511).is_empty());
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|(_, p)| p["type"] == "ws_reconnected")
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_failed_initial_queue_does_not_report_ready() {
+        let (core, mut rx, _dir) = core_with_events();
+        let generation = core.begin_live().unwrap();
+        let mut conn = FakeTransport::new(vec![fake_handshake(&[(510, 1)])], |cmd, _, _, _| {
+            if cmd == 510 {
+                return Err(zalo_core::error::ZaloApiError::Message(
+                    "fake send failed".into(),
+                ));
+            }
+            Ok(())
+        });
+        // A send failure must close this connection rather than announce a
+        // successful catchup. The outer run loop will retry with backoff.
+        let outcome = run_fake_session(&core, &mut conn, generation, true).await;
+        assert!(matches!(outcome, Outcome::Closed { received: false }));
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|(_, p)| p["type"] == "ws_reconnected")
+        );
+        assert!(core.ws_out.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reconnect_failed_next_page_retries_without_losing_current_page() {
+        let (core, mut rx, _dir) = core_with_events();
+        seed_pre_disconnect(&core);
+        while rx.try_recv().is_ok() {}
+        let generation = core.begin_live().unwrap();
+        let mut conn =
+            FakeTransport::new(vec![fake_handshake(&[(510, 1)])], |cmd, _, req, frames| {
+                if cmd == 510 {
+                    if req["first"] == true {
+                        frames.push_back(WsPoll::Event(fake_page(
+                            cmd,
+                            req,
+                            vec![fake_message("missed-1", 1_700_000_001_000, false)],
+                            true,
+                        )));
+                        // Simulate transport remaining able to read despite failed
+                        // write. Client must stop instead of silently listening.
+                        frames.push_back(WsPoll::Alive);
+                    } else {
+                        return Err(zalo_core::error::ZaloApiError::Message(
+                            "fake page send failed".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            });
+        run_fake_session(&core, &mut conn, generation, true).await;
+        assert_eq!(
+            conn.reads, 2,
+            "phải ngừng socket cũ ngay khi gửi trang tiếp lỗi"
+        );
+        let history = core.db.history("peer1", None, None, 10).unwrap();
+        assert_eq!(
+            history.len(),
+            2,
+            "vẫn cache trang vừa nhận trước khi reconnect"
+        );
+
+        let mut recovered = FakeTransport::new(
+            vec![fake_handshake(&[(510, 1), (511, 1)])],
+            push_gap_on_request,
+        );
+        run_fake_session(&core, &mut recovered, generation, true).await;
+        let history = core.db.history("peer1", None, None, 10).unwrap();
+        assert_eq!(
+            history.len(),
+            3,
+            "replay bổ sung đúng tin, không trùng trang cũ"
+        );
+        let received_direct = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|(event, p)| {
+                event == "chat-event" && p["type"] == "message" && p["thread_id"] == "peer1"
+            })
+            .count();
+        assert_eq!(received_direct, 2);
+    }
+
+    #[tokio::test]
+    async fn reconnect_drops_old_session_frame_after_switch() {
+        let (core, mut rx, dir) = core_with_events();
+        let generation = core.begin_live().unwrap();
+        let mut conn = FakeTransport::new(
+            vec![fake_page(
+                510,
+                &json!({}),
+                vec![fake_message("old-account", 1_700_000_001_000, false)],
+                false,
+            )],
+            |_, _, _, _| Ok(()),
+        );
+        let switch_core = core.clone();
+        let dir = dir.0.clone();
+        conn.before_read = Some(Box::new(move || {
+            switch_core.bump_session_gen();
+            switch_core.stop_live();
+            switch_core.db.switch_account(&dir, "me2").unwrap();
+            switch_core.ctx.lock().unwrap().uid = Some("me2".into());
+            switch_core.begin_live().unwrap();
+        }));
+        let outcome = run_fake_session(&core, &mut conn, generation, true).await;
+        assert!(matches!(outcome, Outcome::Stopped));
+        assert!(core.db.history("peer1", None, None, 10).unwrap().is_empty());
+        assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|(_, p)| p["type"] == "message"));
+    }
+
+    #[tokio::test]
+    async fn reconnect_old_listener_cannot_overwrite_or_clear_new_channel() {
+        let (core, _, _dir) = core_with_events();
+        let old_generation = core.begin_live().unwrap();
+        core.bump_session_gen();
+        core.stop_live();
+        let new_generation = core.begin_live().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(core.set_ws_out_for_live(new_generation, tx));
+        let mut old = FakeTransport::new(vec![fake_handshake(&[(510, 1)])], push_gap_on_request);
+        assert!(matches!(
+            run_fake_session(&core, &mut old, old_generation, true).await,
+            Outcome::Stopped
+        ));
+        assert_eq!(old.reads, 0);
+        core.clear_ws_out_for_live(old_generation);
+        core.ws_send(510, 1, "{}").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (510, 1, "{}".into()));
+    }
+
+    #[tokio::test]
+    async fn reconnect_rejects_frame_after_logout_generation_bumped() {
+        let (core, mut rx, _dir) = core_with_events();
+        let generation = core.begin_live().unwrap();
+        let mut conn = FakeTransport::new(
+            vec![fake_page(
+                510,
+                &json!({}),
+                vec![fake_message("late", 1_700_000_001_000, false)],
+                false,
+            )],
+            |_, _, _, _| Ok(()),
+        );
+        let logout_core = core.clone();
+        // Logout nâng session_gen trước khi stop_live; frame có thể đến đúng
+        // giữa hai bước này. Không cho frame cũ ghi DB hoặc phát event.
+        conn.before_read = Some(Box::new(move || {
+            logout_core.bump_session_gen();
+        }));
+        assert!(matches!(
+            run_fake_session(&core, &mut conn, generation, true).await,
+            Outcome::Stopped
+        ));
+        assert!(core.db.history("peer1", None, None, 10).unwrap().is_empty());
+        assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|(_, p)| p["type"] == "message"));
     }
 
     #[test]
@@ -3060,6 +3603,109 @@ mod tests {
             1,
             "replay tin cũ của mình không được xoá unread của tin đối phương mới hơn"
         );
+    }
+
+    #[test]
+    fn live_group_message_521_is_not_offline_replay() {
+        let (core, mut rx, _dir) = core_with_events();
+        let group = "group_flags";
+        let ts = 1_700_000_100_000;
+        let mk = |cmd: u64, sub: u8, bucket: &str, mid: &str, ts: i64| {
+            let to = if bucket == "groupMsgs" { group } else { "me1" };
+            json!({
+                "cmd": cmd,
+                "subCmd": sub,
+                "data": { (bucket): [{
+                    "uidFrom": "friend_flags", "idTo": to, "msgType": "webchat",
+                    "dName": "Thành viên", "content": "Tin thử nghiệm",
+                    "msgId": mid, "cliMsgId": format!("c_{mid}"), "ts": ts,
+                }]}
+            })
+        };
+
+        let live = mk(521, 0, "groupMsgs", "g_live_1", ts);
+        dispatch_chat(&core, "me1", &live);
+        let (event, payload) = rx.try_recv().expect("tin nhóm live phải emit chat-event");
+        assert_eq!(event, "chat-event");
+        assert_eq!(payload["type"], "message");
+        assert_eq!(payload["thread_id"], group);
+        assert_eq!(payload["is_group"], true);
+        assert_eq!(payload["from"], "them");
+        assert_eq!(payload["replay"], false, "cmd 521/sub0 là tin nhóm live");
+        assert_eq!(payload["already_seen"], false);
+        dispatch_chat(&core, "me1", &live);
+        assert!(rx.try_recv().is_err(), "không emit lại cùng một tin");
+
+        // Các opcode queue offline của 1-1, nhóm, OA/biến thể khác giữ nguyên replay.
+        for (i, (cmd, sub, bucket)) in [
+            (510, 1, "msgs"),
+            (511, 1, "groupMsgs"),
+            (516, 0, "pageMsgs"),
+            (521, 1, "groupMsgs"),
+            (521, 0, "pageMsgs"),
+        ].into_iter().enumerate() {
+            dispatch_chat(&core, "me1", &mk(
+                cmd, sub, bucket, &format!("replay_{i}"), ts + 10 + i as i64,
+            ));
+            let (_, payload) = rx.try_recv().expect("tin replay vẫn phải emit cho UI");
+            assert_eq!(payload["replay"], true, "cmd={cmd} sub={sub} bucket={bucket}");
+        }
+
+        // Response có dấu hiệu hàng đợi không được bật thông báo dù cmd/sub giống push live.
+        let mut by_req_id = mk(521, 0, "groupMsgs", "queued_req", ts + 20);
+        by_req_id["data"]["reqId"] = json!("req_7");
+        let mut by_queue_status = mk(521, 0, "groupMsgs", "queued_status", ts + 21);
+        by_queue_status["data"]["queueStatus"] = json!({"521_0": {"lastId": "123"}});
+        let mut by_more = mk(521, 0, "groupMsgs", "queued_more", ts + 22);
+        by_more["data"]["more"] = json!(1);
+        let mut last_page = mk(521, 0, "groupMsgs", "queued_last", ts + 23);
+        last_page["data"]["more"] = json!(0);
+        last_page["data"]["lastActionId"] = json!("124");
+        let mut by_root_req_id = mk(521, 0, "groupMsgs", "queued_root", ts + 24);
+        by_root_req_id["req_id"] = json!("req_8");
+        for frame in [by_req_id, by_queue_status, by_more, last_page, by_root_req_id] {
+            dispatch_chat(&core, "me1", &frame);
+            let (_, payload) = rx.try_recv().expect("queue response vẫn lưu");
+            assert_eq!(payload["replay"], true);
+        }
+
+        // MED-11: `more: 0` + `lastActionId: "0"` chỉ là mốc rỗng, không phải
+        // phân trang → vẫn là push live 521/0.
+        let mut zero_more = mk(521, 0, "groupMsgs", "g_live_zero_more", ts + 26);
+        zero_more["data"]["more"] = json!(0);
+        zero_more["data"]["lastActionId"] = json!("0");
+        dispatch_chat(&core, "me1", &zero_more);
+        let (_, payload) = rx.try_recv().expect("tin live more=0 vẫn emit");
+        assert_eq!(
+            payload["replay"], false,
+            "more=0 + lastActionId=0 là live, không phải replay"
+        );
+        // MED-11: `more: "TRUE"` (hoa thường lẫn lộn) vẫn bị coi là paging.
+        let mut true_more = mk(521, 0, "groupMsgs", "g_replay_true_more", ts + 27);
+        true_more["data"]["more"] = json!("TRUE");
+        dispatch_chat(&core, "me1", &true_more);
+        let (_, payload) = rx.try_recv().expect("tin replay more=TRUE vẫn lưu");
+        assert_eq!(payload["replay"], true, "more=\"TRUE\" phải là replay");
+
+        // Tin riêng live không bị thay đổi.
+        dispatch_chat(&core, "me1", &mk(501, 0, "msgs", "direct_live", ts + 30));
+        let (_, payload) = rx.try_recv().unwrap();
+        assert_eq!(payload["is_group"], false);
+        assert_eq!(payload["replay"], false);
+
+        // Mốc đã đọc và tin tự gửi vẫn giữ nguyên cờ bảo vệ dùng bởi bộ lọc UI.
+        core.db.mark_thread_read(group);
+        dispatch_chat(&core, "me1", &mk(521, 0, "groupMsgs", "g_seen", ts + 5));
+        let (_, payload) = rx.try_recv().unwrap();
+        assert_eq!(payload["replay"], false);
+        assert_eq!(payload["already_seen"], true);
+
+        let mut own = mk(521, 0, "groupMsgs", "g_own", ts + 40);
+        own["data"]["groupMsgs"][0]["uidFrom"] = json!("0");
+        dispatch_chat(&core, "me1", &own);
+        let (_, payload) = rx.try_recv().unwrap();
+        assert_eq!(payload["from"], "me");
+        assert_eq!(payload["replay"], false);
     }
 
     #[test]
