@@ -1495,14 +1495,15 @@ mod tests {
             .position(|a| *a == OsString::from("-noti.wav"))
             .expect("phải có đường dẫn");
         assert!(sep < at, "ffplay: {ff_dash:?}");
-        // macOS `afplay` không nhận `--`; file bắt đầu bằng `-` gắn tiền tố `./`.
+        // macOS `afplay` không nhận `--`; file bắt đầu bằng `-` gắn tiền tố `.` + MAIN_SEPARATOR (`./` trên Unix, `.\` trên Windows).
         assert_eq!(
             player_args("afplay", p, AudioRole::Notification),
             vec![OsString::from("/x/noti.wav")]
         );
+        let expected_dash = format!(".{}-noti.wav", std::path::MAIN_SEPARATOR);
         assert_eq!(
             player_args("afplay", dash, AudioRole::Notification),
-            vec![OsString::from("./-noti.wav")]
+            vec![OsString::from(expected_dash)]
         );
     }
 
