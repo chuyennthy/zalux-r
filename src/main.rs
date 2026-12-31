@@ -1302,6 +1302,8 @@ fn main() {
             let main_win_close = main_win.clone();
             let lightbox_win_close = lightbox_win.clone();
             cx.on_action(move |_: &CloseActiveWindow, cx| {
+                let main_win_close = main_win_close.clone();
+                let lightbox_win_close = lightbox_win_close.clone();
                 defer_active_window_action(cx, move |window| {
                     // HIGH-01: lưu geometry cửa sổ chính/lightbox trước khi
                     // đóng bằng `Cmd+W` (chỉ khi không fullscreen).
